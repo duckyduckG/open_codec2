@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<!--
+Copyright (c) 2018 - 2019, The Linux Foundation. All rights reserved.
+Copyright (c) 2026 Aman <duckyduckg65@gmail.com>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+      copyright notice, this list of conditions and the following
+      disclaimer in the documentation and/or other materials provided
+      with the distribution.
+    * Neither the name of The Linux Foundation nor the names of its
+      contributors may be used to endorse or promote products derived
+      from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED "AS IS" AND ANY EXPRESS OR IMPLIED
+WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT
+ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS
+BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR
+BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
+IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+-->
+<configs>
+        <property name="vidc_enc_csc_custom_matrix" value="0"/>
+        <!-- Bitmask for arb mode: 1: AVC, 2: HEVC, 4: MPEG2 -->
+        <property name="vidc_dec_arb_mode_override" value="7"/>
+        <!-- Bitmask for linear color: 1: 8-bit, 2: 10-bit (0 enables NV12_UBWC for C2D/RGBA surfaces) -->
+        <property name="vidc_enc_linear_color_format" value="0"/>
+        <!-- Disable UBWC usage on 8-bit encoder input Surface on devices where CamX requires linear input -->
+        <property name="vidc_enc_input_ubwc_usage" value="0"/>
+        <property name="vidc_enc_bitrate_savings_enable" value="1"/>
+        <!-- Legacy firmware compatibility: use PRIMARY NV12_UBWC + C2D linear readback -->
+        <property name="vidc_dec_mpeg2_ubwc_only" value="1"/>
+        <property name="vidc_dec_vp8_legacy_only" value="1"/>
+        <!-- Disable 10-bit HEVC encoder profile on unsupported devices -->
+        <property name="vidc_enc_disable_10bit_hevc" value="1"/>
+</configs>

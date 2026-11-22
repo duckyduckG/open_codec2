@@ -1,0 +1,173 @@
+// Copyright 2026 Aman <duckyduckg65@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+// Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
+// See LICENSE for the full license text.
+
+// OpenC2: open-source Qualcomm Venus V4L2 Codec2 HAL
+
+prebuilt_etc {
+    name: "openc2-platform-config",
+    vendor: true,
+    srcs: select(soong_config_variable("ANDROID", "target_board_platform"), {
+        "msmnile": [
+            "configs/msmnile/media_codecs_c2.xml",
+            "configs/msmnile/media_codecs_performance_c2.xml",
+            "configs/msmnile/system_properties.xml",
+        ],
+        "kona": [
+            "configs/kona/media_codecs_c2.xml",
+            "configs/kona/media_codecs_performance_c2.xml",
+            "configs/kona/system_properties.xml",
+        ],
+        "lahaina": [
+            "configs/lahaina/media_codecs_c2.xml",
+            "configs/lahaina/media_codecs_performance_c2.xml",
+            "configs/lahaina/system_properties.xml",
+        ],
+        default: ["configs/system_properties.xml"],
+    }),
+}
+
+cc_library_shared {
+    name: "libOpenC2",
+    defaults: ["libcodec2-impl-defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++17",
+    rtti: true,
+    cflags: [
+        "-Wno-deprecated-declarations",
+    ] + select(soong_config_variable("ANDROID", "target_board_platform"), {
+        "msmnile": ["-DVIDC_MSMNILE_HEADER"],
+        default: [],
+    }) + select(soong_config_variable("openc2", "use_dma_heap"), {
+        "true": ["-DOPENC2_USE_DMA_HEAP"],
+        default: [],
+    }) + select(soong_config_variable("openc2", "gralloc_mapper_version"), {
+        "4": ["-DOPENC2_MAPPER_4"],
+        default: [],
+    }),
+    local_include_dirs: ["include"],
+    export_include_dirs: ["include"],
+    header_libs: [
+        "display_headers",
+        "libcodec2_headers",
+        "libcodec2_vndk_headers",
+        "qti_kernel_headers",
+    ] + select(soong_config_variable("openc2", "use_dma_heap"), {
+        "true": [],
+        default: ["libion_headers"],
+    }),
+    srcs: [
+        "src/common/OpenC2PlatformConfig.cpp",
+        "src/common/OpenC2Alloc.cpp",
+        "src/common/OpenC2Gralloc.cpp",
+        "src/common/OpenC2V4l2.cpp",
+        "src/common/OpenC2ColorUtils.cpp",
+        "src/common/OpenC2Caps.cpp",
+        "src/common/OpenC2Registry.cpp",
+        "src/common/OpenC2Interface.cpp",
+        "src/common/OpenC2Store.cpp",
+        "src/c2dec/OpenC2Decoder.cpp",
+        "src/c2denc/OpenC2C2d.cpp",
+        "src/c2denc/OpenC2FastCV.cpp",
+        "src/c2enc/OpenC2Encoder.cpp",
+    ] + select(soong_config_variable("openc2", "use_dma_heap"), {
+        "true": ["src/common/OpenC2DmaHeap.cpp"],
+        default: ["src/common/OpenC2Ion.cpp"],
+    }),
+    shared_libs: [
+        "libC2D2",
+        "libcutils",
+        "libhidlbase",
+        "libnativewindow",
+        "libqdMetaData",
+    ] + select(soong_config_variable("openc2", "use_dma_heap"), {
+        "true": ["libdmabufheap"],
+        default: ["libion"],
+    }) + select(soong_config_variable("openc2", "gralloc_mapper_version"), {
+        "4": ["android.hardware.graphics.mapper@4.0"],
+        default: ["android.hardware.graphics.mapper@3.0"],
+    }),
+}
+
+// Default HIDL 1.0 Codec2 HAL service
+cc_binary {
+    name: "vendor.qti.media.c2@1.0-service",
+    vendor: true,
+    relative_install_path: "hw",
+    compile_multilib: "64",
+    cpp_std: "c++17",
+    init_rc: ["configs/init/vendor.qti.media.c2@1.0-service.rc"],
+    vintf_fragments: ["configs/vintf/manifest/c2_manifest_vendor_hidl.xml"],
+    local_include_dirs: ["include"],
+    header_libs: [
+        "libcodec2_headers",
+        "libcodec2_vndk_headers",
+    ],
+    srcs: [
+        "src/service/service_hidl.cpp",
+    ],
+    shared_libs: [
+        "android.hardware.media.c2@1.0",
+        "libavservices_minijail",
+        "libbinder",
+        "libcodec2_hidl@1.0",
+        "libcodec2_vndk",
+        "libcutils",
+        "libhidlbase",
+        "liblog",
+        "libOpenC2",
+        "libutils",
+        "libvndksupport",
+    ],
+    required: [
+        "codec2.vendor.base-arm64.policy",
+        "codec2.vendor.ext-arm64.policy",
+    ],
+}
+
+// Optional AIDL Codec2 HAL service (enabled via OPENC2_USE_AIDL := true)
+cc_binary {
+    name: "vendor.qti.media.c2-service",
+    defaults: ["libcodec2-aidl-defaults"],
+    vendor: true,
+    relative_install_path: "hw",
+    compile_multilib: "64",
+    cpp_std: "c++17",
+    init_rc: ["configs/init/vendor.qti.media.c2-service.rc"],
+    vintf_fragments: ["configs/vintf/manifest/c2_manifest_vendor.xml"],
+    local_include_dirs: ["include"],
+    header_libs: [
+        "libcodec2_headers",
+        "libcodec2_vndk_headers",
+    ],
+    srcs: [
+        "src/service/service.cpp",
+    ],
+    shared_libs: [
+        "libavservices_minijail",
+        "libbinder_ndk",
+        "libcutils",
+        "libOpenC2",
+        "libvndksupport",
+    ],
+    required: [
+        "codec2.vendor.base-arm64.policy",
+        "codec2.vendor.ext-arm64.policy",
+    ],
+}
+
+prebuilt_etc {
+    name: "codec2.vendor.base-arm64.policy",
+    vendor: true,
+    sub_dir: "seccomp_policy",
+    src: "configs/seccomp_policy/codec2.vendor.base-arm64.policy",
+}
+
+prebuilt_etc {
+    name: "codec2.vendor.ext-arm64.policy",
+    vendor: true,
+    sub_dir: "seccomp_policy",
+    src: "configs/seccomp_policy/codec2.vendor.ext-arm64.policy",
+}

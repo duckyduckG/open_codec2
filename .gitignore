@@ -1,0 +1,10 @@
+backup/
+out_ndk/
+build_ndk.sh
+omx/
+tests/
+*.o
+*.a
+*.so
+*.orig
+*.rej

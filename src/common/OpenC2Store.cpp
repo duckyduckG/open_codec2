@@ -7,6 +7,8 @@
  * See LICENSE for the full license text.
  */
 
+// Create codec components and expose the Codec2 store interface.
+
 #define LOG_TAG "OpenC2Store"
 
 #include "OpenC2Store.h"
@@ -18,7 +20,6 @@
 #include <linux/msm_ion.h>
 #include <linux/msm_ion_ids.h>
 #endif
-#include <log/log.h>
 #include <system/graphics-base-v1.0.h>
 
 #include <cstring>
@@ -26,6 +27,7 @@
 #include "OpenC2Decoder.h"
 #include "OpenC2Encoder.h"
 #include "OpenC2Interface.h"
+#include "OpenC2Platform.h"
 #include "OpenC2Registry.h"
 #include "OpenC2Version.h"
 
@@ -61,6 +63,7 @@ public:
 #else
                 C2StoreIonUsageInfo,
 #endif
+                C2SystemResourceStruct,
                 C2FlexiblePixelFormatDescriptorStruct,
                 C2StoreFlexiblePixelFormatDescriptorsInfo,
                 C2ColorXyStruct,
@@ -116,6 +119,21 @@ public:
                 .withSetter(SetIonUsage)
                 .build());
 #endif
+
+        // MSM8150, Kona and Lahaina use MAX_SUPPORTED_INSTANCES in VIDC.
+        auto capacity = C2ResourcesCapacityTuning::AllocShared(1);
+        capacity->m.values[0] = C2SystemResourceStruct(kVidcSessionResource, CONST, 16);
+        addParameter(
+            DefineParam(mResourcesCapacity, C2_PARAMKEY_RESOURCES_CAPACITY)
+                .withConstValue(capacity)
+                .build());
+
+        // No known reservations outside Codec2. Active Codec2 sessions are
+        // accounted for separately through resources.needed.
+        addParameter(
+            DefineParam(mResourcesExcluded, C2_PARAMKEY_RESOURCES_EXCLUDED)
+                .withConstValue(C2ResourcesExcludedTuning::AllocShared(0))
+                .build());
 
         mFlexiblePixelFormats =
             C2StoreFlexiblePixelFormatDescriptorsInfo::AllocShared(2);
@@ -189,6 +207,8 @@ private:
 #else
     std::shared_ptr<C2StoreIonUsageInfo> mIonUsageInfo;
 #endif
+    std::shared_ptr<C2ResourcesCapacityTuning> mResourcesCapacity;
+    std::shared_ptr<C2ResourcesExcludedTuning> mResourcesExcluded;
     std::shared_ptr<C2StoreFlexiblePixelFormatDescriptorsInfo> mFlexiblePixelFormats;
 };
 
@@ -212,8 +232,10 @@ OpenC2Store::OpenC2Store()
         }
         mTraits.push_back(t);
     }
-    ALOGI("OpenC2 v%s initialized with %zu codecs",
-          OPENC2_VERSION_STRING, mTraits.size());
+    OPENC2_INFO("OpenC2 v%s initialized with %zu codecs (platform=%s, venus_layout=%s)",
+          OPENC2_VERSION_STRING, mTraits.size(),
+          OpenC2Platform::BoardPlatform().empty() ? "default" : OpenC2Platform::BoardPlatform().c_str(),
+          OpenC2Platform::IsLegacyVenusLayout() ? "128x32" : "512x512");
 }
 
 c2_status_t OpenC2Store::createComponent(
@@ -226,18 +248,21 @@ c2_status_t OpenC2Store::createComponent(
 
     const CodecDescriptor* desc = FindCodecDescriptor(name);
     if (!desc) {
-        ALOGW("createComponent: unknown codec '%s'", name.c_str());
+        OPENC2_WARN("createComponent: unknown codec '%s'", name.c_str());
         return C2_NOT_FOUND;
     }
 
+    if (desc->kind != C2Component::KIND_DECODER && desc->kind != C2Component::KIND_ENCODER) {
+        return C2_BAD_VALUE;
+    }
     c2_node_id_t id = mNextNodeId.fetch_add(1);
     auto helper = std::make_shared<OpenC2Interface>(*desc, mReflector);
     if (desc->kind == C2Component::KIND_DECODER) {
         *component = std::make_shared<OpenC2Decoder>(*desc, id, helper);
-    } else {
+    } else if (desc->kind == C2Component::KIND_ENCODER) {
         *component = std::make_shared<OpenC2Encoder>(*desc, id, helper);
     }
-    ALOGI("Created %s (secure=%d, id=%u)",
+    OPENC2_INFO("Created %s (secure=%d, id=%u)",
           desc->c2Name.c_str(), desc->isSecure ? 1 : 0, id);
     return C2_OK;
 }
@@ -255,6 +280,9 @@ c2_status_t OpenC2Store::createInterface(
         return C2_NOT_FOUND;
     }
 
+    if (desc->kind != C2Component::KIND_DECODER && desc->kind != C2Component::KIND_ENCODER) {
+        return C2_BAD_VALUE;
+    }
     auto helper = std::make_shared<OpenC2Interface>(*desc, mReflector);
     *interface = std::make_shared<OpenC2ComponentInterface>(
         desc->c2Name, mNextNodeId.fetch_add(1), helper);

@@ -9,6 +9,8 @@
 
 #pragma once
 
+// Translate color aspects and HDR metadata between Codec2, gralloc and V4L2.
+
 #include <C2Config.h>
 #include <color_metadata.h>
 #include <cutils/native_handle.h>
@@ -97,18 +99,28 @@ public:
                                     bool* outHasHdr,
                                     C2HdrStaticMetadataStruct* outHdr);
 
-    // Write COLOR_METADATA & PP_PARAM_INTERLACED to an imported gralloc private_handle_t.
+    // Write COLOR_METADATA, PP_PARAM_INTERLACED, optional UPDATE_REFRESH_RATE & VIDEO_TIMESTAMP_INFO.
     static void WriteDecoderGrallocMetadata(native_handle_t* importedHandle,
                                             const C2ColorAspectsStruct& ca,
                                             const C2HdrStaticMetadataStruct* hdrStatic,
                                             const std::vector<uint8_t>* hdr10Plus,
-                                            bool isInterlaced);
+                                            bool isInterlaced,
+                                            float refreshRateHz = 0.0f,
+                                            int64_t timestampUs = -1,
+                                            uint32_t frameNumber = 0);
 
-    // Read GET_COLOR_METADATA & GET_VT_TIMESTAMP from an imported gralloc private_handle_t.
+    // Read GET_COLOR_METADATA, GET_VT_TIMESTAMP, GET_CVP_METADATA & GET_UBWC_CR_STATS_INFO.
     static bool ReadEncoderGrallocColorMetadata(native_handle_t* importedHandle,
                                                 ColorMetaData* outMeta);
     static bool ReadEncoderGrallocVtTimestampUs(native_handle_t* importedHandle,
                                                 int64_t* outTsUs);
+    static bool ReadEncoderGrallocCvpMetadata(native_handle_t* importedHandle,
+                                              std::vector<uint8_t>* outPayload,
+                                              uint32_t* outCaptureFpsQ16 = nullptr,
+                                              uint32_t* outCvpFpsQ16 = nullptr);
+    static bool ReadEncoderGrallocUbwcStats(native_handle_t* importedHandle,
+                                            uint32_t* outValidCount);
+    static float QueryMaxDisplayRefreshRateHz();
 
     // ISO/IEC 23001-8 (ITU-T H.273) CICP conversions for V4L2 Venus controls & extradata.
     static int32_t C2PrimariesToIso(C2Color::primaries_t p);

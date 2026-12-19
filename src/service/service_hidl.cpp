@@ -7,12 +7,12 @@
  * See LICENSE for the full license text.
  */
 
+// Register the HIDL Codec2 component store and serve Binder requests.
 #define LOG_TAG "vendor.qti.media.c2@1.0-service"
 
 #include <android/hardware/media/c2/1.0/IComponentStore.h>
 #include <codec2/hidl/1.0/ComponentStore.h>
 #include <hidl/HidlTransportSupport.h>
-#include <log/log.h>
 #include <minijail.h>
 
 #include <csignal>
@@ -29,7 +29,7 @@ static constexpr const char* kExtSeccompPolicyPath =
 
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
-    ALOGI("OpenC2 v%s HIDL 1.0 HAL service starting...", OPENC2_VERSION_STRING);
+    OPENC2_INFO("OpenC2 v%s HIDL 1.0 HAL service starting...", OPENC2_VERSION_STRING);
 
     android::SetUpMinijail(kBaseSeccompPolicyPath, kExtSeccompPolicyPath);
 
@@ -41,7 +41,7 @@ int main(int argc, char** argv) {
 
     std::shared_ptr<C2ComponentStore> c2Store = openc2::OpenC2Store::Create();
     if (!c2Store) {
-        ALOGE("Failed to create OpenC2Store");
+        OPENC2_ERROR("Failed to create OpenC2Store");
         return 1;
     }
 
@@ -49,17 +49,17 @@ int main(int argc, char** argv) {
     using ::android::hardware::media::c2::V1_0::utils::ComponentStore;
     android::sp<IComponentStore> service = new ComponentStore(c2Store);
     if (!service) {
-        ALOGE("Cannot create Codec2 HIDL 1.0 ComponentStore wrapper");
+        OPENC2_ERROR("Cannot create Codec2 HIDL 1.0 ComponentStore wrapper");
         return 1;
     }
 
     constexpr const char* kInstanceName = "default";
     if (service->registerAsService(kInstanceName) != android::OK) {
-        ALOGE("Cannot register android.hardware.media.c2@1.0::IComponentStore/%s", kInstanceName);
+        OPENC2_ERROR("Cannot register android.hardware.media.c2@1.0::IComponentStore/%s", kInstanceName);
         return 1;
     }
 
-    ALOGI("Registered android.hardware.media.c2@1.0::IComponentStore/%s", kInstanceName);
+    OPENC2_INFO("Registered android.hardware.media.c2@1.0::IComponentStore/%s", kInstanceName);
     android::hardware::joinRpcThreadpool();
     return 0;
 }

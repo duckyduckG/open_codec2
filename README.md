@@ -4,7 +4,7 @@ Open-source Qualcomm Venus V4L2 Codec2 HAL (`libOpenC2` + `vendor.qti.media.c2@1
 
 ## Version and Support
 
-- **Current version:** `v1.0.0`.
+- **Current version:** `v2.0.0`.
 - **Kernel support:** Qcom kernel 5.4+ (`msm_vidc` V4L2) only.
 
 ## Features
@@ -41,7 +41,7 @@ SOONG_CONFIG_openc2_use_dma_heap := true
 SOONG_CONFIG_openc2_gralloc_mapper_version := 4
 ```
 
-## Platform Properties (`configs/<platform>/system_properties.xml`)
+## Platform Properties
 
 | Property | Default | `msmnile` / legacy | Description |
 | --- | :---: | :---: | --- |
@@ -51,6 +51,19 @@ SOONG_CONFIG_openc2_gralloc_mapper_version := 4
 | `vidc_dec_vp8_legacy_only` | `0` | `1` | Legacy VP8 firmware mode (PRIMARY `NV12_UBWC` + C2D readback / linear guard) |
 | `vidc_enc_disable_10bit_hevc` | `0` | `1` | Omit 10-bit HEVC encoder profiles and formats |
 | `vidc_disable_hdr` | `0` | `0` | Bitmask (`1`: decoder, `2`: encoder, `3`: both) to disable HDR profiles |
+
+## Debug Properties
+
+All debug properties are disabled by default and read once at HAL service startup (`setprop <prop> 1` followed by restarting the Codec2 HAL service).
+
+| Property | Values | Description |
+| --- | :---: | --- |
+| `vendor.debug.openc2.all` | `0` / `1` | Master switch to enable all debug domains below |
+| `vendor.debug.openc2.flow` | `0` / `1` | Decoder buffer-flow, Surface pool, and stall diagnostics (falls back to `log.tag.OpenC2Flow=DEBUG` if unset) |
+| `vendor.debug.openc2.v4l2` | `0` / `1` | V4L2 device open, format, control, flush, and event traces |
+| `vendor.debug.openc2.enc` | `0` / `1` | Encoder flush epoch, conversion, and capture-dequeue traces |
+| `vendor.debug.openc2.c2d` | `0` / `1` | GPU C2D destination map cache and conversion traces |
+| `vendor.debug.openc2.caps` | `0` / `1` | Hardware capability probing and platform cap limit traces |
 
 ## License
 

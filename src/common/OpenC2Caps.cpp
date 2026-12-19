@@ -7,6 +7,8 @@
  * See LICENSE for the full license text.
  */
 
+// Probe each codec on the driver and cache the limits used by Codec2.
+
 #define LOG_TAG "OpenC2Caps"
 
 #include "OpenC2Caps.h"
@@ -14,12 +16,6 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <linux/videodev2.h>
-#include <log/log.h>
-#ifdef VIDC_MSMNILE_HEADER
-#include <vidc_gen3meta/media/msm_vidc_utils.h>
-#else
-#include <vidc/media/msm_vidc_utils.h>
-#endif
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -31,7 +27,9 @@
 #include <utility>
 #include <vector>
 
-#include "OpenC2PlatformConfig.h"
+#include "OpenC2Menu.h"
+#include "OpenC2Platform.h"
+#include "OpenC2VendorXML.h"
 #include "OpenC2V4l2.h"
 
 namespace openc2 {
@@ -58,7 +56,8 @@ static bool TranslateV4l2ProfileToC2(CodecType type, int32_t v4l2Prof, uint32_t*
                     *outC2 = C2Config::PROFILE_AVC_HIGH; return true;
                 case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH:
                     *outC2 = C2Config::PROFILE_AVC_CONSTRAINED_HIGH; return true;
-                default: return false;
+                default:
+                    return false;
             }
         case CodecType::HEVC:
         case CodecType::HEIC:
@@ -69,7 +68,8 @@ static bool TranslateV4l2ProfileToC2(CodecType type, int32_t v4l2Prof, uint32_t*
                     *outC2 = C2Config::PROFILE_HEVC_MAIN_10; return true;
                 case V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE:
                     *outC2 = C2Config::PROFILE_HEVC_MAIN_STILL; return true;
-                default: return false;
+                default:
+                    return false;
             }
         case CodecType::VP9:
             switch (v4l2Prof) {
@@ -81,7 +81,8 @@ static bool TranslateV4l2ProfileToC2(CodecType type, int32_t v4l2Prof, uint32_t*
                     *outC2 = C2Config::PROFILE_VP9_2; return true;
                 case V4L2_MPEG_VIDEO_VP9_PROFILE_3:
                     *outC2 = C2Config::PROFILE_VP9_3; return true;
-                default: return false;
+                default:
+                    return false;
             }
         case CodecType::MPEG2:
             switch (v4l2Prof) {
@@ -91,16 +92,14 @@ static bool TranslateV4l2ProfileToC2(CodecType type, int32_t v4l2Prof, uint32_t*
                     *outC2 = C2Config::PROFILE_MP2V_MAIN; return true;
                 case V4L2_MPEG_VIDC_VIDEO_MPEG2_PROFILE_HIGH:
                     *outC2 = C2Config::PROFILE_MP2V_HIGH; return true;
-                default: return false;
+                default:
+                    return false;
             }
         case CodecType::VP8:
-            switch (v4l2Prof) {
-                case V4L2_MPEG_VIDEO_VP8_PROFILE_0: *outC2 = C2Config::PROFILE_VP8_0; return true;
-                case V4L2_MPEG_VIDEO_VP8_PROFILE_1: *outC2 = C2Config::PROFILE_VP8_1; return true;
-                case V4L2_MPEG_VIDEO_VP8_PROFILE_2: *outC2 = C2Config::PROFILE_VP8_2; return true;
-                case V4L2_MPEG_VIDEO_VP8_PROFILE_3: *outC2 = C2Config::PROFILE_VP8_3; return true;
-                default: return false;
-            }
+            if (v4l2Prof < V4L2_MPEG_VIDEO_VP8_PROFILE_0 ||
+                v4l2Prof > V4L2_MPEG_VIDEO_VP8_PROFILE_3) return false;
+            *outC2 = VendorProfileLevel::kVp8Profile0 + (v4l2Prof - V4L2_MPEG_VIDEO_VP8_PROFILE_0);
+            return true;
     }
     return false;
 }
@@ -109,85 +108,209 @@ static bool TranslateV4l2LevelToC2(CodecType type, int32_t v4l2Lvl, bool highTie
     switch (type) {
         case CodecType::AVC:
             switch (v4l2Lvl) {
-                case V4L2_MPEG_VIDEO_H264_LEVEL_1_0: *outC2 = C2Config::LEVEL_AVC_1;   return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_1B:  *outC2 = C2Config::LEVEL_AVC_1B;  return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_1_1: *outC2 = C2Config::LEVEL_AVC_1_1; return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_1_2: *outC2 = C2Config::LEVEL_AVC_1_2; return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_1_3: *outC2 = C2Config::LEVEL_AVC_1_3; return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_2_0: *outC2 = C2Config::LEVEL_AVC_2;   return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_2_1: *outC2 = C2Config::LEVEL_AVC_2_1; return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_2_2: *outC2 = C2Config::LEVEL_AVC_2_2; return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_3_0: *outC2 = C2Config::LEVEL_AVC_3;   return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_3_1: *outC2 = C2Config::LEVEL_AVC_3_1; return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_3_2: *outC2 = C2Config::LEVEL_AVC_3_2; return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_4_0: *outC2 = C2Config::LEVEL_AVC_4;   return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_4_1: *outC2 = C2Config::LEVEL_AVC_4_1; return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_4_2: *outC2 = C2Config::LEVEL_AVC_4_2; return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_5_0: *outC2 = C2Config::LEVEL_AVC_5;   return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_5_1: *outC2 = C2Config::LEVEL_AVC_5_1; return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_5_2: *outC2 = C2Config::LEVEL_AVC_5_2; return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_6_0: *outC2 = C2Config::LEVEL_AVC_6;   return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_6_1: *outC2 = C2Config::LEVEL_AVC_6_1; return true;
-                case V4L2_MPEG_VIDEO_H264_LEVEL_6_2: *outC2 = C2Config::LEVEL_AVC_6_2; return true;
-                default: return false;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_1_0:
+                    *outC2 = C2Config::LEVEL_AVC_1;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_1B:
+                    *outC2 = C2Config::LEVEL_AVC_1B;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_1_1:
+                    *outC2 = C2Config::LEVEL_AVC_1_1;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_1_2:
+                    *outC2 = C2Config::LEVEL_AVC_1_2;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_1_3:
+                    *outC2 = C2Config::LEVEL_AVC_1_3;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_2_0:
+                    *outC2 = C2Config::LEVEL_AVC_2;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_2_1:
+                    *outC2 = C2Config::LEVEL_AVC_2_1;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_2_2:
+                    *outC2 = C2Config::LEVEL_AVC_2_2;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_3_0:
+                    *outC2 = C2Config::LEVEL_AVC_3;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_3_1:
+                    *outC2 = C2Config::LEVEL_AVC_3_1;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_3_2:
+                    *outC2 = C2Config::LEVEL_AVC_3_2;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_4_0:
+                    *outC2 = C2Config::LEVEL_AVC_4;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_4_1:
+                    *outC2 = C2Config::LEVEL_AVC_4_1;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_4_2:
+                    *outC2 = C2Config::LEVEL_AVC_4_2;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_5_0:
+                    *outC2 = C2Config::LEVEL_AVC_5;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_5_1:
+                    *outC2 = C2Config::LEVEL_AVC_5_1;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_5_2:
+                    *outC2 = C2Config::LEVEL_AVC_5_2;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_6_0:
+                    *outC2 = C2Config::LEVEL_AVC_6;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_6_1:
+                    *outC2 = C2Config::LEVEL_AVC_6_1;
+                    return true;
+                case V4L2_MPEG_VIDEO_H264_LEVEL_6_2:
+                    *outC2 = C2Config::LEVEL_AVC_6_2;
+                    return true;
+                default:
+                    return false;
             }
         case CodecType::HEVC:
         case CodecType::HEIC:
             if (!highTier) {
                 switch (v4l2Lvl) {
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_1:   *outC2 = C2Config::LEVEL_HEVC_MAIN_1;   return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_2:   *outC2 = C2Config::LEVEL_HEVC_MAIN_2;   return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1: *outC2 = C2Config::LEVEL_HEVC_MAIN_2_1; return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_3:   *outC2 = C2Config::LEVEL_HEVC_MAIN_3;   return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1: *outC2 = C2Config::LEVEL_HEVC_MAIN_3_1; return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_4:   *outC2 = C2Config::LEVEL_HEVC_MAIN_4;   return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1: *outC2 = C2Config::LEVEL_HEVC_MAIN_4_1; return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_5:   *outC2 = C2Config::LEVEL_HEVC_MAIN_5;   return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1: *outC2 = C2Config::LEVEL_HEVC_MAIN_5_1; return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2: *outC2 = C2Config::LEVEL_HEVC_MAIN_5_2; return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_6:   *outC2 = C2Config::LEVEL_HEVC_MAIN_6;   return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1: *outC2 = C2Config::LEVEL_HEVC_MAIN_6_1; return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2: *outC2 = C2Config::LEVEL_HEVC_MAIN_6_2; return true;
-                    default: return false;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_1:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_1;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_2:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_2;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_2_1;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_3:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_3;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_3_1;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_4:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_4;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_4_1;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_5:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_5;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_5_1;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_5_2;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_6:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_6;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_6_1;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2:
+                        *outC2 = C2Config::LEVEL_HEVC_MAIN_6_2;
+                        return true;
+                    default:
+                        return false;
                 }
             } else {
+                if (v4l2Lvl >= V4L2_MPEG_VIDEO_HEVC_LEVEL_1 &&
+                    v4l2Lvl <= V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1) {
+                    *outC2 = VendorProfileLevel::kHevcHigh1 + (v4l2Lvl - V4L2_MPEG_VIDEO_HEVC_LEVEL_1);
+                    return true;
+                }
                 switch (v4l2Lvl) {
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_4:   *outC2 = C2Config::LEVEL_HEVC_HIGH_4;   return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1: *outC2 = C2Config::LEVEL_HEVC_HIGH_4_1; return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_5:   *outC2 = C2Config::LEVEL_HEVC_HIGH_5;   return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1: *outC2 = C2Config::LEVEL_HEVC_HIGH_5_1; return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2: *outC2 = C2Config::LEVEL_HEVC_HIGH_5_2; return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_6:   *outC2 = C2Config::LEVEL_HEVC_HIGH_6;   return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1: *outC2 = C2Config::LEVEL_HEVC_HIGH_6_1; return true;
-                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2: *outC2 = C2Config::LEVEL_HEVC_HIGH_6_2; return true;
-                    default: return false;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_4:
+                        *outC2 = C2Config::LEVEL_HEVC_HIGH_4;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1:
+                        *outC2 = C2Config::LEVEL_HEVC_HIGH_4_1;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_5:
+                        *outC2 = C2Config::LEVEL_HEVC_HIGH_5;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1:
+                        *outC2 = C2Config::LEVEL_HEVC_HIGH_5_1;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2:
+                        *outC2 = C2Config::LEVEL_HEVC_HIGH_5_2;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_6:
+                        *outC2 = C2Config::LEVEL_HEVC_HIGH_6;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1:
+                        *outC2 = C2Config::LEVEL_HEVC_HIGH_6_1;
+                        return true;
+                    case V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2:
+                        *outC2 = C2Config::LEVEL_HEVC_HIGH_6_2;
+                        return true;
+                    default:
+                        return false;
                 }
             }
         case CodecType::VP9:
             switch (v4l2Lvl) {
-                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_1:  *outC2 = C2Config::LEVEL_VP9_1;   return true;
-                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_11: *outC2 = C2Config::LEVEL_VP9_1_1; return true;
-                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_2:  *outC2 = C2Config::LEVEL_VP9_2;   return true;
-                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_21: *outC2 = C2Config::LEVEL_VP9_2_1; return true;
-                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_3:  *outC2 = C2Config::LEVEL_VP9_3;   return true;
-                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_31: *outC2 = C2Config::LEVEL_VP9_3_1; return true;
-                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_4:  *outC2 = C2Config::LEVEL_VP9_4;   return true;
-                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_41: *outC2 = C2Config::LEVEL_VP9_4_1; return true;
-                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_5:  *outC2 = C2Config::LEVEL_VP9_5;   return true;
-                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_51: *outC2 = C2Config::LEVEL_VP9_5_1; return true;
-                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_6:  *outC2 = C2Config::LEVEL_VP9_6;   return true;
-                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_61: *outC2 = C2Config::LEVEL_VP9_6_1; return true;
-                default: return false;
+                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_1:
+                    *outC2 = C2Config::LEVEL_VP9_1;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_11:
+                    *outC2 = C2Config::LEVEL_VP9_1_1;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_2:
+                    *outC2 = C2Config::LEVEL_VP9_2;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_21:
+                    *outC2 = C2Config::LEVEL_VP9_2_1;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_3:
+                    *outC2 = C2Config::LEVEL_VP9_3;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_31:
+                    *outC2 = C2Config::LEVEL_VP9_3_1;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_4:
+                    *outC2 = C2Config::LEVEL_VP9_4;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_41:
+                    *outC2 = C2Config::LEVEL_VP9_4_1;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_5:
+                    *outC2 = C2Config::LEVEL_VP9_5;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_51:
+                    *outC2 = C2Config::LEVEL_VP9_5_1;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_6:
+                    *outC2 = C2Config::LEVEL_VP9_6;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_VP9_LEVEL_61:
+                    *outC2 = C2Config::LEVEL_VP9_6_1;
+                    return true;
+                default:
+                    return false;
             }
         case CodecType::MPEG2:
             switch (v4l2Lvl) {
-                case V4L2_MPEG_VIDC_VIDEO_MPEG2_LEVEL_0: *outC2 = C2Config::LEVEL_MP2V_LOW;  return true;
-                case V4L2_MPEG_VIDC_VIDEO_MPEG2_LEVEL_1: *outC2 = C2Config::LEVEL_MP2V_MAIN; return true;
-                case V4L2_MPEG_VIDC_VIDEO_MPEG2_LEVEL_2: *outC2 = C2Config::LEVEL_MP2V_HIGH; return true;
-                default: return false;
+                case V4L2_MPEG_VIDC_VIDEO_MPEG2_LEVEL_0:
+                    *outC2 = C2Config::LEVEL_MP2V_LOW;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_MPEG2_LEVEL_1:
+                    *outC2 = C2Config::LEVEL_MP2V_MAIN;
+                    return true;
+                case V4L2_MPEG_VIDC_VIDEO_MPEG2_LEVEL_2:
+                    *outC2 = C2Config::LEVEL_MP2V_HIGH;
+                    return true;
+                default:
+                    return false;
             }
         case CodecType::VP8:
-            *outC2 = C2Config::LEVEL_UNUSED;
+            if (v4l2Lvl < V4L2_MPEG_VIDC_VIDEO_VP8_VERSION_0 ||
+                v4l2Lvl > V4L2_MPEG_VIDC_VIDEO_VP8_VERSION_3) return false;
+            *outC2 = VendorProfileLevel::kVp8Version0 + (v4l2Lvl - V4L2_MPEG_VIDC_VIDEO_VP8_VERSION_0);
             return true;
     }
     return false;
@@ -211,18 +334,11 @@ std::vector<uint32_t> V4l2ProfileMaskToC2(CodecType type, uint32_t mask, bool di
             PushUnique(&out, c2Prof);
         }
     }
-    if (type == CodecType::VP8 && out.empty()) {
-        out.push_back(C2Config::PROFILE_VP8_0);
-    }
     return out;
 }
 
 std::vector<uint32_t> V4l2LevelRangeToC2(CodecType type, int32_t maxLvl, bool hevcHighTier) {
     std::vector<uint32_t> out;
-    if (type == CodecType::VP8) {
-        out.push_back(C2Config::LEVEL_UNUSED);
-        return out;
-    }
     const int32_t limit = std::min<int32_t>(maxLvl, 64);
     for (int32_t lvl = 0; lvl <= limit; ++lvl) {
         uint32_t c2Lvl = 0;
@@ -250,19 +366,21 @@ uint32_t ComputeMaxInputBufferSize(CodecType type,
     // - Uses compression divisor = 2 (1 for VP9, 4 for >4K), doubled when secure (SM_READ_PROTECTED).
     // - Adds 25% headroom for HEVC/VP9 10-bit/HDR unless vidc_disable_hdr is enabled.
     // - Page-aligns (4096 bytes) the resulting buffer size.
-    const uint32_t curMbs = ((width + 15u) >> 4) * ((height + 15u) >> 4);
-    const uint32_t maxMbs = (maxWidth * maxHeight) >> 8;
+    using namespace InputBufferLimits;
+    const uint32_t curMbs = ((width + kMacroblockSide - 1) / kMacroblockSide) *
+                            ((height + kMacroblockSide - 1) / kMacroblockSide);
+    const uint32_t maxMbs = (maxWidth * maxHeight) / kPixelsPerBlock;
 
     uint32_t divisor = 2u;
-    uint32_t capMbs = 0x9000u;  // 36864 MBs (4096x2304)
-    if (curMbs <= 0x9000u) {
+    uint32_t capMbs = k4kBlocks;
+    if (curMbs <= k4kBlocks) {
         divisor = (type == CodecType::VP9) ? 1u : 2u;
     } else {
         divisor = 4u;
         capMbs = maxMbs;
     }
 
-    uint32_t calcMbs = std::max<uint32_t>(0x1fe0u /* 1920x1088 */, maxMbs);
+    uint32_t calcMbs = std::max<uint32_t>(kFullHdBlocks, maxMbs);
     if (capMbs <= maxMbs) {
         calcMbs = capMbs;
     }
@@ -270,22 +388,40 @@ uint32_t ComputeMaxInputBufferSize(CodecType type,
     uint32_t effDivisor = divisor << (isSecure ? 1u : 0u);
     if (type == CodecType::HEIC) {
         effDivisor = 1u;
-        calcMbs = std::max<uint32_t>(0x1fe0u, curMbs);
+        calcMbs = curMbs;
     } else if (maxMbs < capMbs) {
         effDivisor = 1u;
     }
 
-    uint64_t bytes = (static_cast<uint64_t>(calcMbs) * 384u) / std::max<uint32_t>(1u, effDivisor);
+    uint64_t bytes = (static_cast<uint64_t>(calcMbs) * kYuv420BytesPerBlock) /
+                     std::max<uint32_t>(1u, effDivisor);
     if (!disableHdr && (type == CodecType::HEVC || type == CodecType::VP9)) {
         bytes += (bytes >> 2);  // +25% for 10-bit / HDR streams
     }
-    return static_cast<uint32_t>((bytes + 0xfffu) & ~0xfffu);
+    constexpr uint32_t kAlignmentMask = kAlignmentBytes - 1;
+    return static_cast<uint32_t>((bytes + kAlignmentMask) & ~kAlignmentMask);
 }
 
-HardwareCaps ProbeHardwareCaps(bool isDecoder, CodecType type, bool isSecure) {
+void ApplyVp8ControlRanges(HardwareCaps& caps, int32_t maxLayers, int32_t layers,
+                           int32_t count, int32_t mark, int32_t mask) {
+    // Generic gen3meta controls may accept writes without programming VP8.
+    // Require matching codec-specific ranges, including the base layer.
+    caps.maxHierPLayers = maxLayers >= 2 && maxLayers <= HardwareCaps::kVp8MaxHierPLayers &&
+            layers == maxLayers
+            ? static_cast<uint32_t>(maxLayers) : 0u;
+    caps.maxLtrCount = count > 0 && count <= HardwareCaps::kVp8MaxLtrCount &&
+            mark == count - 1 &&
+            mask == (1 << count) - 1 ? static_cast<uint32_t>(count) : 0u;
+}
+
+HardwareCaps ProbeHardwareCaps(C2Component::kind_t kind, CodecType type, bool isSecure) {
+    const bool isDecoder = kind == C2Component::KIND_DECODER;
+    const bool isEncoder = kind == C2Component::KIND_ENCODER;
+    if (!isDecoder && !isEncoder) return {};
+
     static std::mutex sCacheLock;
-    static std::map<std::tuple<bool, CodecType, bool>, HardwareCaps> sCache;
-    const auto key = std::make_tuple(isDecoder, type, isSecure);
+    static std::map<std::tuple<C2Component::kind_t, CodecType, bool>, HardwareCaps> sCache;
+    const auto key = std::make_tuple(kind, type, isSecure);
     {
         std::lock_guard<std::mutex> lk(sCacheLock);
         auto it = sCache.find(key);
@@ -295,8 +431,8 @@ HardwareCaps ProbeHardwareCaps(bool isDecoder, CodecType type, bool isSecure) {
     }
 
     HardwareCaps caps {};
-    const bool disableHdr = OpenC2PlatformConfig::Get().disableHdr(isDecoder);
-    const bool disableEnc10Bit = !isDecoder && OpenC2PlatformConfig::Get().encDisable10BitHevc();
+    const bool disableHdr = OpenC2VendorXML::Get().disableHdr(kind);
+    const bool disableEnc10Bit = isEncoder && OpenC2VendorXML::Get().encDisable10BitHevc();
     const bool filterHdrProfiles = disableHdr || disableEnc10Bit;
     const char* devPath = isDecoder ? "/dev/video32" : "/dev/video33";
     int fd = ::open(devPath, O_RDWR | O_NONBLOCK);
@@ -304,12 +440,12 @@ HardwareCaps ProbeHardwareCaps(bool isDecoder, CodecType type, bool isSecure) {
     if (fd >= 0) {
         struct v4l2_capability vcap {};
         if (::ioctl(fd, VIDIOC_QUERYCAP, &vcap) == 0) {
-            ALOGV("Probed %s caps: driver=%s card=%s version=0x%x caps=0x%x",
+            OPENC2_VERBOSE("Probed %s caps: driver=%s card=%s version=0x%x caps=0x%x",
                   devPath, vcap.driver, vcap.card, vcap.version, vcap.capabilities);
         }
 
         // HEIC requires grid mode enabled before S_FMT / ENUM_FRAMESIZES.
-        if (!isDecoder && type == CodecType::HEIC) {
+        if (isEncoder && type == CodecType::HEIC) {
             struct v4l2_control gridCtrl {};
             gridCtrl.id = V4L2_CID_MPEG_VIDC_IMG_GRID_SIZE;
             gridCtrl.value = 1;
@@ -322,7 +458,7 @@ HardwareCaps ProbeHardwareCaps(bool isDecoder, CodecType type, bool isSecure) {
             secCtrl.id = V4L2_CID_MPEG_VIDC_VIDEO_SECURE;
             secCtrl.value = 1;
             if (::ioctl(fd, VIDIOC_S_CTRL, &secCtrl) != 0) {
-                ALOGW("VIDIOC_S_CTRL(VIDEO_SECURE) failed on %s (codec=%s, errno=%d)",
+                OPENC2_WARN("VIDIOC_S_CTRL(VIDEO_SECURE) failed on %s (codec=%s, errno=%d)",
                       devPath, V4l2Device::V4l2PixFmtName(fourcc), errno);
             }
         }
@@ -335,11 +471,16 @@ HardwareCaps ProbeHardwareCaps(bool isDecoder, CodecType type, bool isSecure) {
         fmt.fmt.pix_mp.width = (type == CodecType::HEIC) ? 512u : 320u;
         fmt.fmt.pix_mp.height = (type == CodecType::HEIC) ? 512u : 240u;
         fmt.fmt.pix_mp.pixelformat = fourcc;
-        if (::ioctl(fd, VIDIOC_S_FMT, &fmt) != 0) {
-            ALOGW("VIDIOC_S_FMT failed on %s (codec=%s, sec=%d, errno=%d)",
+        if (::ioctl(fd, VIDIOC_S_FMT, &fmt) != 0 || fmt.fmt.pix_mp.pixelformat != fourcc) {
+            OPENC2_WARN("VIDIOC_S_FMT failed on %s (codec=%s, sec=%d, errno=%d)",
                   devPath, V4l2Device::V4l2PixFmtName(fourcc), isSecure ? 1 : 0, errno);
+            ::close(fd);
+            fd = -1;
         }
+    }
 
+    bool menusComplete = true;
+    if (fd >= 0) {
         struct v4l2_frmsizeenum fse {};
         fse.index = 0;
         fse.pixel_format = fourcc;
@@ -353,14 +494,14 @@ HardwareCaps ProbeHardwareCaps(bool isDecoder, CodecType type, bool isSecure) {
             caps.maxHeight = fse.stepwise.max_height;
             caps.stepHeight = std::max<uint32_t>(2u, fse.stepwise.step_height);
         } else {
-            ALOGW("VIDIOC_ENUM_FRAMESIZES failed/non-stepwise on %s (codec=%s, type=%u, errno=%d)",
+            OPENC2_WARN("VIDIOC_ENUM_FRAMESIZES failed/non-stepwise on %s (codec=%s, type=%u, errno=%d)",
                   devPath, V4l2Device::V4l2PixFmtName(fourcc), fse.type, errno);
         }
 
         auto queryCtrl = [&](uint32_t cid, struct v4l2_queryctrl* outQc) -> bool {
             struct v4l2_queryctrl qc {};
             qc.id = cid;
-            if (::ioctl(fd, VIDIOC_QUERYCTRL, &qc) == 0) {
+            if (::ioctl(fd, VIDIOC_QUERYCTRL, &qc) == 0 && !(qc.flags & V4L2_CTRL_FLAG_DISABLED)) {
                 if (outQc) *outQc = qc;
                 return true;
             }
@@ -382,14 +523,22 @@ HardwareCaps ProbeHardwareCaps(bool isDecoder, CodecType type, bool isSecure) {
         if (isDecoder) {
             caps.hasLowLatencyHint = queryCtrl(V4L2_CID_MPEG_VIDC_VIDEO_LOWLATENCY_HINT, nullptr);
             caps.hasBufferSizeLimit = queryCtrl(V4L2_CID_MPEG_VIDC_VIDEO_BUFFER_SIZE_LIMIT, nullptr);
-        } else {
+        } else if (isEncoder) {
             caps.hasBitrateSavings = queryCtrl(V4L2_CID_MPEG_VIDC_VENC_BITRATE_SAVINGS, nullptr);
             caps.hasVpeCscCustomMatrix = queryCtrl(V4L2_CID_MPEG_VIDC_VIDEO_VPE_CSC_CUSTOM_MATRIX, nullptr);
         }
 
-        // Probe supported profiles & levels (and HEVC tier) for BOTH decoders and encoders.
-        // Try standard V4L2 VIDIOC_QUERYMENU first, falling back to v4l2_queryctrl
-        // range/bitmask when QUERYMENU is unsupported.
+        const auto readMenu = [&, fd](uint32_t id, int32_t* defaultIndex = nullptr) {
+            bool complete = true;
+            auto values = ReadCodecMenu(id, [fd](unsigned long request, void* arg) {
+                return ::ioctl(fd, request, arg);
+            }, complete, defaultIndex);
+            if (!complete) {
+                OPENC2_WARN("Incomplete codec menu 0x%x on %s", id, devPath);
+                menusComplete = false;
+            }
+            return values;
+        };
         uint32_t profCid = 0, lvlCid = 0;
         if (type == CodecType::AVC) {
             profCid = V4L2_CID_MPEG_VIDEO_H264_PROFILE;
@@ -404,212 +553,170 @@ HardwareCaps ProbeHardwareCaps(bool isDecoder, CodecType type, bool isSecure) {
             profCid = V4L2_CID_MPEG_VIDC_VIDEO_MPEG2_PROFILE;
             lvlCid = V4L2_CID_MPEG_VIDC_VIDEO_MPEG2_LEVEL;
         } else if (type == CodecType::VP8) {
-            // In Codec2, VP8 versions 0..3 map to PROFILE_VP8_0..3 (and LEVEL_UNUSED).
-            // msm_vidc reports VP8 versions via V4L2_CID_MPEG_VIDC_VIDEO_VP8_PROFILE_LEVEL
-            // (VERSION_0..3), while V4L2_CID_MPEG_VIDEO_VP8_PROFILE only lists PROFILE_0.
-            profCid = V4L2_CID_MPEG_VIDC_VIDEO_VP8_PROFILE_LEVEL;
+            profCid = V4L2_CID_MPEG_VIDEO_VP8_PROFILE;
             lvlCid = V4L2_CID_MPEG_VIDC_VIDEO_VP8_PROFILE_LEVEL;
         }
 
-        auto translateProfile = [&](uint32_t cid, int32_t idx, uint32_t* outC2) -> bool {
-            if (type == CodecType::VP8 && cid == V4L2_CID_MPEG_VIDC_VIDEO_VP8_PROFILE_LEVEL) {
-                switch (idx) {
-                    case V4L2_MPEG_VIDC_VIDEO_VP8_VERSION_0: *outC2 = C2Config::PROFILE_VP8_0; return true;
-                    case V4L2_MPEG_VIDC_VIDEO_VP8_VERSION_1: *outC2 = C2Config::PROFILE_VP8_1; return true;
-                    case V4L2_MPEG_VIDC_VIDEO_VP8_VERSION_2: *outC2 = C2Config::PROFILE_VP8_2; return true;
-                    case V4L2_MPEG_VIDC_VIDEO_VP8_VERSION_3: *outC2 = C2Config::PROFILE_VP8_3; return true;
-                    default: return false;
-                }
-            }
-            return TranslateV4l2ProfileToC2(type, idx, outC2);
-        };
-
-        auto probeProfilesForCid = [&](uint32_t cid) {
-            struct v4l2_queryctrl pqc {};
-            if (!queryCtrl(cid, &pqc)) return;
-            if (pqc.type == V4L2_CTRL_TYPE_MENU && pqc.minimum <= pqc.maximum) {
-                const int32_t maxIdx = std::min<int32_t>(pqc.maximum, 63);
-                for (int32_t idx = std::max<int32_t>(0, pqc.minimum); idx <= maxIdx; ++idx) {
-                    struct v4l2_querymenu qm {};
-                    qm.id = cid;
-                    qm.index = static_cast<uint32_t>(idx);
-                    if (::ioctl(fd, VIDIOC_QUERYMENU, &qm) == 0) {
-                        uint32_t c2Prof = 0;
-                        if (translateProfile(cid, idx, &c2Prof)) {
-                            if (!filterHdrProfiles || !IsHdrProfile(c2Prof)) {
-                                PushUnique(&caps.supportedProfiles, c2Prof);
-                            }
-                        }
-                    }
-                }
-            }
-            if (caps.supportedProfiles.empty() && pqc.flags != 0) {
-                if (type == CodecType::VP8 && cid == V4L2_CID_MPEG_VIDC_VIDEO_VP8_PROFILE_LEVEL) {
-                    for (int32_t bit = V4L2_MPEG_VIDC_VIDEO_VP8_VERSION_0;
-                         bit <= V4L2_MPEG_VIDC_VIDEO_VP8_VERSION_3; ++bit) {
-                        if ((pqc.flags & (1u << bit)) != 0) {
-                            uint32_t c2Prof = 0;
-                            if (translateProfile(cid, bit, &c2Prof)) {
-                                PushUnique(&caps.supportedProfiles, c2Prof);
-                            }
-                        }
-                    }
-                } else {
-                    caps.supportedProfiles = V4l2ProfileMaskToC2(type, pqc.flags, filterHdrProfiles);
-                }
-            }
-            if (caps.supportedProfiles.empty() && type == CodecType::VP8 &&
-                pqc.minimum >= 0 && pqc.maximum >= pqc.minimum) {
-                const int32_t maxIdx = std::min<int32_t>(pqc.maximum, 8);
-                for (int32_t idx = pqc.minimum; idx <= maxIdx; ++idx) {
-                    uint32_t c2Prof = 0;
-                    if (translateProfile(cid, idx, &c2Prof)) {
-                        PushUnique(&caps.supportedProfiles, c2Prof);
-                    }
-                }
-            }
-        };
-
+        int32_t defaultIndex = -1;
         if (profCid) {
-            probeProfilesForCid(profCid);
-        }
-        if (type == CodecType::VP8 && caps.supportedProfiles.empty()) {
-            probeProfilesForCid(V4L2_CID_MPEG_VIDEO_VP8_PROFILE);
-        }
-        if (type == CodecType::VP8 && caps.supportedProfiles.empty()) {
-            caps.supportedProfiles.push_back(C2Config::PROFILE_VP8_0);
-        }
-
-        bool hevcHighTier = false;
-        if (type == CodecType::HEVC || type == CodecType::HEIC) {
-            struct v4l2_queryctrl tqc {};
-            if (queryCtrl(V4L2_CID_MPEG_VIDEO_HEVC_TIER, &tqc)) {
-                struct v4l2_querymenu qm {};
-                qm.id = V4L2_CID_MPEG_VIDEO_HEVC_TIER;
-                qm.index = V4L2_MPEG_VIDEO_HEVC_TIER_HIGH;
-                if (::ioctl(fd, VIDIOC_QUERYMENU, &qm) == 0 ||
-                    tqc.maximum >= V4L2_MPEG_VIDEO_HEVC_TIER_HIGH) {
-                    hevcHighTier = true;
-                }
+            const auto profiles = readMenu(profCid, &defaultIndex);
+            uint32_t driverDefault;
+            if (TranslateV4l2ProfileToC2(type, defaultIndex, &driverDefault) &&
+                !(filterHdrProfiles && IsHdrProfile(driverDefault))) {
+                caps.defaultProfile = driverDefault;
+            }
+            for (int32_t index : profiles) {
+                uint32_t profile;
+                if (!TranslateV4l2ProfileToC2(type, index, &profile) ||
+                    (filterHdrProfiles && IsHdrProfile(profile))) continue;
+                PushUnique(&caps.supportedProfiles, profile);
             }
         }
 
-        if (lvlCid) {
-            struct v4l2_queryctrl lqc {};
-            if (queryCtrl(lvlCid, &lqc)) {
-                if (lqc.type == V4L2_CTRL_TYPE_MENU && lqc.minimum <= lqc.maximum) {
-                    const int32_t maxIdx = std::min<int32_t>(lqc.maximum, 63);
-                    for (int32_t idx = std::max<int32_t>(0, lqc.minimum); idx <= maxIdx; ++idx) {
-                        struct v4l2_querymenu qm {};
-                        qm.id = lvlCid;
-                        qm.index = static_cast<uint32_t>(idx);
-                        if (::ioctl(fd, VIDIOC_QUERYMENU, &qm) == 0) {
-                            uint32_t c2Lvl = 0;
-                            if (TranslateV4l2LevelToC2(type, idx, /*highTier=*/false, &c2Lvl)) {
-                                PushUnique(&caps.supportedLevels, c2Lvl);
-                            }
-                        }
+        const bool hevc = type == CodecType::HEVC || type == CodecType::HEIC;
+        std::vector<int32_t> tiers;
+        if (hevc) {
+            tiers = readMenu(V4L2_CID_MPEG_VIDEO_HEVC_TIER);
+            caps.hasHevcTier = !tiers.empty();
+        } else {
+            tiers.push_back(V4L2_MPEG_VIDEO_HEVC_TIER_MAIN);
+        }
+        if (lvlCid && !tiers.empty()) {
+            const auto levels = readMenu(lvlCid);
+            for (int32_t tier : tiers) {
+                if (tier != V4L2_MPEG_VIDEO_HEVC_TIER_MAIN &&
+                    tier != V4L2_MPEG_VIDEO_HEVC_TIER_HIGH) continue;
+                for (int32_t index : levels) {
+                    uint32_t level;
+                    if (TranslateV4l2LevelToC2(type, index,
+                                              tier == V4L2_MPEG_VIDEO_HEVC_TIER_HIGH, &level)) {
+                        PushUnique(&caps.supportedLevels, level);
                     }
-                    if ((type == CodecType::HEVC || type == CodecType::HEIC) && hevcHighTier) {
-                        for (int32_t idx = std::max<int32_t>(0, lqc.minimum); idx <= maxIdx; ++idx) {
-                            struct v4l2_querymenu qm {};
-                            qm.id = lvlCid;
-                            qm.index = static_cast<uint32_t>(idx);
-                            if (::ioctl(fd, VIDIOC_QUERYMENU, &qm) == 0) {
-                                uint32_t c2Lvl = 0;
-                                if (TranslateV4l2LevelToC2(type, idx, /*highTier=*/true, &c2Lvl)) {
-                                    PushUnique(&caps.supportedLevels, c2Lvl);
-                                }
-                            }
-                        }
-                    }
-                }
-                if (caps.supportedLevels.empty()) {
-                    caps.supportedLevels = V4l2LevelRangeToC2(type, lqc.maximum, hevcHighTier);
                 }
             }
         }
+        [[maybe_unused]] const bool hevcHighTier =
+                std::find(tiers.begin(), tiers.end(), V4L2_MPEG_VIDEO_HEVC_TIER_HIGH) != tiers.end();
 
-        if (!isDecoder) {
+        if (isEncoder) {
             int32_t lo = 0, hi = 0;
             if (queryRange(V4L2_CID_MPEG_VIDEO_BITRATE, &lo, &hi) && hi > 0) {
                 caps.minBitrate = static_cast<uint32_t>(std::max<int32_t>(1, lo));
                 caps.maxBitrate = static_cast<uint32_t>(hi);
             }
-            if (queryRange(V4L2_CID_MPEG_VIDC_VIDEO_LTRCOUNT, &lo, &hi) && hi >= 0) {
-                caps.maxLtrCount = static_cast<uint32_t>(hi);
-            }
-            if (queryRange(V4L2_CID_MPEG_VIDEO_B_FRAMES, &lo, &hi) && hi >= 0) {
-                caps.maxBFrames = static_cast<uint32_t>(hi);
-            }
-            if (type == CodecType::AVC || type == CodecType::HEVC || type == CodecType::HEIC) {
-                // msm_venc packs per-frame-type QP ranges into a single 32-bit control:
-                // V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP / MAX_QP uniformly across codecs.
-                if (queryRange(V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, &lo, &hi)) {
-                    caps.minQp = std::max<int32_t>(1, lo & 0xFF);
+            if (type == CodecType::AVC || type == CodecType::HEVC) {
+                if (queryRange(V4L2_CID_MPEG_VIDC_VIDEO_LTRCOUNT, &lo, &hi) && hi > 0) {
+                    caps.maxLtrCount = static_cast<uint32_t>(hi);
                 }
-                if (queryRange(V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, &lo, &hi) && hi > 0) {
-                    int32_t q = hi & 0xFF;
-                    caps.maxQp = (q > 0 && q <= 51) ? q : 51;
+                if (queryRange(V4L2_CID_MPEG_VIDEO_B_FRAMES, &lo, &hi) && hi > 0) {
+                    caps.maxBFrames = static_cast<uint32_t>(hi);
+                }
+                if (queryRange(V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_MB, &lo, &hi) && hi > 0) {
+                    caps.maxSliceMB = static_cast<uint32_t>(hi);
+                }
+                if (queryRange(V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_BYTES, &lo, &hi) && hi > 0) {
+                    caps.minSliceBytes = static_cast<uint32_t>(std::max(1, lo));
+                    caps.maxSliceBytes = static_cast<uint32_t>(hi);
                 }
             }
             if (type == CodecType::AVC || type == CodecType::HEVC ||
                 type == CodecType::HEIC || type == CodecType::VP8) {
+                // msm_venc packs per-frame-type QP ranges into a single 32-bit control:
+                // V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP / MAX_QP uniformly across codecs.
+                if (queryRange(V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, &lo, &hi)) {
+                    caps.minQp = lo & UINT8_MAX;
+                }
+                if (queryRange(V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, &lo, &hi) && hi > 0) {
+                    // Some VIDC drivers return the packed control's full storage
+                    // range for every codec. Only VP8 uses that full range.
+                    if (hi != HardwareCaps::kPackedQpMax || type == CodecType::VP8) {
+                        caps.maxQp = hi & UINT8_MAX;
+                    }
+                }
+            }
+            if (type == CodecType::AVC || type == CodecType::HEVC ||
+                type == CodecType::VP8) {
                 if (queryRange(V4L2_CID_MPEG_VIDC_VIDEO_HEVC_MAX_HIER_CODING_LAYER, &lo, &hi) && hi >= 0) {
                     caps.maxHierPLayers = static_cast<uint32_t>(hi);
                 }
             }
         }
 
+        if (isEncoder && type == CodecType::VP8) {
+            auto maximum = [&](uint32_t id) {
+                int32_t value;
+                return queryRange(id, nullptr, &value) ? value : -1;
+            };
+            const int32_t layers = caps.maxHierPLayers > 1 && caps.maxHierPLayers <= 4
+                    ? maximum(V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_LAYER) : -1;
+            const int32_t count = maximum(V4L2_CID_MPEG_VIDC_VIDEO_LTRCOUNT);
+            const bool hasLtr = count > 0 && count <= 2;
+            ApplyVp8ControlRanges(caps, caps.maxHierPLayers, layers, count,
+                    hasLtr ? maximum(V4L2_CID_MPEG_VIDC_VIDEO_MARKLTRFRAME) : -1,
+                    hasLtr ? maximum(V4L2_CID_MPEG_VIDC_VIDEO_USELTRFRAME) : -1);
+        }
+
+        if (isEncoder && type == CodecType::HEVC && caps.maxHierPLayers > 1) {
+            struct v4l2_querymenu menu {};
+            menu.id = V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_TYPE;
+            menu.index = V4L2_MPEG_VIDEO_HEVC_HIERARCHICAL_CODING_B;
+            if (::ioctl(fd, VIDIOC_QUERYMENU, &menu) == 0) {
+                caps.maxHierBLayers = std::min(2u, caps.maxHierPLayers - 1);
+            }
+        }
+
         const bool legacyUbwcCompat =
             isDecoder &&
-            ((type == CodecType::MPEG2 && OpenC2PlatformConfig::Get().decMpeg2UbwcOnly()) ||
-             (type == CodecType::VP8 && OpenC2PlatformConfig::Get().decVp8LegacyOnly()));
+            ((type == CodecType::MPEG2 && OpenC2VendorXML::Get().decMpeg2UbwcOnly()) ||
+             (type == CodecType::VP8 && OpenC2VendorXML::Get().decVp8LegacyOnly()));
         const bool legacyEncNo10Bit =
-            !isDecoder && (type == CodecType::HEVC || type == CodecType::HEIC) && disableEnc10Bit;
+            isEncoder && (type == CodecType::HEVC || type == CodecType::HEIC) && disableEnc10Bit;
         if (legacyUbwcCompat) {
-            ALOGI("Probed %s (%s%s codec=%s): %ux%u..%ux%u profs=%zu lvls=%zu (highTier=%d) "
+            OPENC2_INFO("Probed %s (%s%s codec=%s): %ux%u..%ux%u profs=%zu lvls=%zu (highTier=%d) "
                   "[compat: legacy firmware PRIMARY NV12_UBWC + C2D readback]",
                   devPath, isDecoder ? "dec" : "enc", isSecure ? "/sec" : "",
                   V4l2Device::V4l2PixFmtName(fourcc),
                   caps.minWidth, caps.minHeight, caps.maxWidth, caps.maxHeight,
                   caps.supportedProfiles.size(), caps.supportedLevels.size(), hevcHighTier ? 1 : 0);
         } else if (legacyEncNo10Bit) {
-            ALOGI("Probed %s (%s%s codec=%s): %ux%u..%ux%u profs=%zu lvls=%zu (highTier=%d) "
+            OPENC2_INFO("Probed %s (%s%s codec=%s): %ux%u..%ux%u profs=%zu lvls=%zu (highTier=%d) "
                   "[compat: 10-bit HEVC encoder disabled via vidc_enc_disable_10bit_hevc]",
                   devPath, isDecoder ? "dec" : "enc", isSecure ? "/sec" : "",
                   V4l2Device::V4l2PixFmtName(fourcc),
                   caps.minWidth, caps.minHeight, caps.maxWidth, caps.maxHeight,
                   caps.supportedProfiles.size(), caps.supportedLevels.size(), hevcHighTier ? 1 : 0);
         } else {
-            ALOGD("Probed %s (%s%s codec=%s): %ux%u..%ux%u profs=%zu lvls=%zu (highTier=%d)",
+            OPENC2_DLOG(Caps, "Probed %s (%s%s codec=%s board=%s legacyLayout=%d): %ux%u..%ux%u profs=%zu lvls=%zu (highTier=%d)",
                   devPath, isDecoder ? "dec" : "enc", isSecure ? "/sec" : "",
                   V4l2Device::V4l2PixFmtName(fourcc),
+                  OpenC2Platform::BoardPlatform().c_str(),
+                  OpenC2Platform::IsLegacyVenusLayout() ? 1 : 0,
                   caps.minWidth, caps.minHeight, caps.maxWidth, caps.maxHeight,
                   caps.supportedProfiles.size(), caps.supportedLevels.size(), hevcHighTier ? 1 : 0);
         }
         ::close(fd);
     } else {
-        ALOGD("Device %s unavailable (codec=%s, errno=%d); using fallback caps",
+        OPENC2_DEBUG("Device %s unavailable (codec=%s, errno=%d); using fallback caps",
               devPath, V4l2Device::V4l2PixFmtName(fourcc), errno);
     }
 
     // Fallback bounds only when /dev/video* is unavailable (e.g. host unit tests) or a query omits them.
-    if (caps.minWidth == 0) caps.minWidth = 96;
-    if (caps.maxWidth == 0) caps.maxWidth = 4096;
-    if (caps.stepWidth == 0) caps.stepWidth = 2;
-    if (caps.minHeight == 0) caps.minHeight = 96;
-    if (caps.maxHeight == 0) caps.maxHeight = 4096;
-    if (caps.stepHeight == 0) caps.stepHeight = 2;
-    if (!isDecoder) {
+    if (caps.minWidth == 0) caps.minWidth = HardwareCaps::kFallbackMinDimension;
+    if (caps.maxWidth == 0) caps.maxWidth = HardwareCaps::kFallbackMaxDimension;
+    if (caps.stepWidth == 0) caps.stepWidth = HardwareCaps::kFallbackDimensionStep;
+    if (caps.minHeight == 0) caps.minHeight = HardwareCaps::kFallbackMinDimension;
+    if (caps.maxHeight == 0) caps.maxHeight = HardwareCaps::kFallbackMaxDimension;
+    if (caps.stepHeight == 0) caps.stepHeight = HardwareCaps::kFallbackDimensionStep;
+    if (isEncoder) {
         if (caps.minBitrate == 0) caps.minBitrate = 1;
-        if (caps.maxBitrate == 0) caps.maxBitrate = 220000000;
-        if (caps.minQp == 0) caps.minQp = 1;
-        if (caps.maxQp == 0) caps.maxQp = 51;
+        if (caps.maxBitrate == 0) caps.maxBitrate = HardwareCaps::kFallbackMaxBitrate;
+        if (caps.maxQp == 0) caps.maxQp = HardwareCaps::kFallbackMaxQp;
     }
+    OpenC2Platform::ApplyPlatformCaps(caps, kind, type);
+    if (isEncoder && caps.minQp > caps.maxQp) caps.minQp = 0;
     {
         std::lock_guard<std::mutex> lk(sCacheLock);
-        sCache[key] = caps;
+        if (caps.probed && menusComplete) sCache[key] = caps;
     }
     return caps;
 }

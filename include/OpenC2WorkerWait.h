@@ -9,6 +9,8 @@
 
 #pragma once
 
+// Choose the decoder worker wait interval when output buffers are unavailable.
+
 #include <C2.h>
 
 #include <algorithm>
@@ -38,6 +40,94 @@ inline int ComputeOutputAllocRetryDelayMs(c2_status_t allocStatus,
     }
     return 10;
 }
+
+// Only throttle fresh graphic pool requests. Input work and recycled blocks can
+// still progress while the consumer holds all available output buffers.
+class CapturePoolRetry {
+public:
+    using Clock = std::chrono::steady_clock;
+    using Time = Clock::time_point;
+
+    void reset() {
+        const auto next = mGeneration + 1;
+        *this = {};
+        mGeneration = next;
+    }
+
+    // Input notifications cannot repair an abandoned producer. Keep the
+    // deadline until a release, pool change or successful fetch.
+    void detached(Time now, uint64_t beforeFetch) {
+        if (beforeFetch != mGeneration) return;
+        reset();
+        mDetached = true;
+        mDeadline = now + std::chrono::milliseconds(100);
+    }
+
+    bool isDetached() const { return mDetached; }
+
+    void inputQueued(Time now) {
+        if (mDetached) return;
+        // Resume immediately after an idle period. Ordinary input bursts
+        // still respect a short retry deadline.
+        if (mIdle) {
+            ++mGeneration;
+            mIdle = false;
+            mDeadline = {};
+            return;
+        }
+        mDeadline = std::min(mDeadline, now + std::chrono::milliseconds(16));
+    }
+
+    void released() {
+        mDetached = false;
+        ++mGeneration;
+        mDeadline = {};
+        mIdle = false;
+        if (mFailures) ++mReleases;
+    }
+
+    uint64_t generation() const { return mGeneration; }
+    uint32_t failures() const { return mFailures; }
+    uint32_t releases() const { return mReleases; }
+
+    int64_t elapsedMs(Time now) const {
+        return mFailures ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   now - mFirstFailure).count() : 0;
+    }
+
+    int remainingMs(Time now) const {
+        if (mDeadline <= now) return 0;
+        return static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(
+                mDeadline - now).count());
+    }
+
+    void blocked(Time now, uint64_t beforeFetch, bool pending, Time lastActivity) {
+        // A release, reset or pool switch supersedes the whole fetch result.
+        if (beforeFetch != mGeneration) return;
+        mDetached = false;
+        if (!mFailures) mFirstFailure = now;
+        ++mFailures;
+        // Pending work can remain in the decoder throughout a pause. Back
+        // off only when both input and buffer release activity have stopped.
+        using namespace std::chrono;
+        const auto quiet = now - lastActivity;
+        mIdle = quiet >= milliseconds(100) && elapsedMs(now) >= 100;
+        int delay = 2 << std::min(mFailures - 1, pending ? 3u : 5u);
+        if (mIdle) {
+            delay = quiet >= milliseconds(250) ? 100 : 50;
+        }
+        mDeadline = now + std::chrono::milliseconds(delay);
+    }
+
+private:
+    bool mDetached = false;
+    bool mIdle = false;
+    Time mDeadline {};
+    Time mFirstFailure {};
+    uint64_t mGeneration = 0;
+    uint32_t mFailures = 0;
+    uint32_t mReleases = 0;
+};
 
 // Monotonic epoch-backed condition variable for codec worker threads.
 // Prevents lost wakeups when the worker unlocks its mutex around blocking allocator calls

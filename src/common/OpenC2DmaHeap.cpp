@@ -7,12 +7,13 @@
  * See LICENSE for the full license text.
  */
 
+// Allocate shared buffers through the DMA heap backend.
+
 #define LOG_TAG "OpenC2DmaHeap"
 
 #include "OpenC2DmaHeap.h"
 
 #include <BufferAllocator/BufferAllocator.h>
-#include <log/log.h>
 
 namespace openc2 {
 
@@ -25,7 +26,7 @@ int AllocateDmaHeapBuffer(size_t bytes, bool& cached) {
         if (fd >= 0) {
             cached = true;  // The system heap requires CPU cache synchronization.
         } else {
-            ALOGE("Allocation from %s and system failed (%zu bytes): %d", heap, bytes, fd);
+            OPENC2_ERROR("Allocation from %s and system failed (%zu bytes): %d", heap, bytes, fd);
         }
     }
     return fd;

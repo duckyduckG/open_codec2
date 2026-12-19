@@ -7,12 +7,15 @@
  * See LICENSE for the full license text.
  */
 
+// Translate color and HDR metadata between Codec2 and vendor representations.
+
 #define LOG_TAG "OpenC2ColorUtils"
 
 #include "OpenC2ColorUtils.h"
 
+#include <dlfcn.h>
+
 #include <gr_priv_handle.h>
-#include <log/log.h>
 #include <qdMetaData.h>
 #include <system/graphics-base-v1.0.h>
 
@@ -117,32 +120,63 @@ bool OpenC2ColorUtils::HdrStaticInfoEqual(const C2HdrStaticMetadataStruct& a,
 uint32_t OpenC2ColorUtils::ColorAspectsToDataSpace(const C2ColorAspectsStruct& ca) {
     uint32_t ds = 0;
     switch (ca.primaries) {
-        case C2Color::PRIMARIES_BT709:        ds |= HAL_DATASPACE_STANDARD_BT709; break;
-        case C2Color::PRIMARIES_BT601_625:    ds |= HAL_DATASPACE_STANDARD_BT601_625; break;
-        case C2Color::PRIMARIES_BT601_525:    ds |= HAL_DATASPACE_STANDARD_BT601_525; break;
+        case C2Color::PRIMARIES_BT709:
+            ds |= HAL_DATASPACE_STANDARD_BT709;
+            break;
+        case C2Color::PRIMARIES_BT601_625:
+            ds |= HAL_DATASPACE_STANDARD_BT601_625;
+            break;
+        case C2Color::PRIMARIES_BT601_525:
+            ds |= HAL_DATASPACE_STANDARD_BT601_525;
+            break;
         case C2Color::PRIMARIES_BT2020:
             ds |= (ca.matrix == C2Color::MATRIX_BT2020_CONSTANT)
                       ? HAL_DATASPACE_STANDARD_BT2020_CONSTANT_LUMINANCE
                       : HAL_DATASPACE_STANDARD_BT2020;
             break;
-        case C2Color::PRIMARIES_BT470_M:      ds |= HAL_DATASPACE_STANDARD_BT470M; break;
-        case C2Color::PRIMARIES_GENERIC_FILM: ds |= HAL_DATASPACE_STANDARD_FILM; break;
-        default: break;
+        case C2Color::PRIMARIES_BT470_M:
+            ds |= HAL_DATASPACE_STANDARD_BT470M;
+            break;
+        case C2Color::PRIMARIES_GENERIC_FILM:
+            ds |= HAL_DATASPACE_STANDARD_FILM;
+            break;
+        default:
+            break;
     }
     switch (ca.transfer) {
-        case C2Color::TRANSFER_LINEAR:  ds |= HAL_DATASPACE_TRANSFER_LINEAR; break;
-        case C2Color::TRANSFER_SRGB:    ds |= HAL_DATASPACE_TRANSFER_SRGB; break;
-        case C2Color::TRANSFER_170M:    ds |= HAL_DATASPACE_TRANSFER_SMPTE_170M; break;
-        case C2Color::TRANSFER_GAMMA22: ds |= HAL_DATASPACE_TRANSFER_GAMMA2_2; break;
-        case C2Color::TRANSFER_GAMMA28: ds |= HAL_DATASPACE_TRANSFER_GAMMA2_8; break;
-        case C2Color::TRANSFER_ST2084:  ds |= HAL_DATASPACE_TRANSFER_ST2084; break;
-        case C2Color::TRANSFER_HLG:     ds |= HAL_DATASPACE_TRANSFER_HLG; break;
-        default: break;
+        case C2Color::TRANSFER_LINEAR:
+            ds |= HAL_DATASPACE_TRANSFER_LINEAR;
+            break;
+        case C2Color::TRANSFER_SRGB:
+            ds |= HAL_DATASPACE_TRANSFER_SRGB;
+            break;
+        case C2Color::TRANSFER_170M:
+            ds |= HAL_DATASPACE_TRANSFER_SMPTE_170M;
+            break;
+        case C2Color::TRANSFER_GAMMA22:
+            ds |= HAL_DATASPACE_TRANSFER_GAMMA2_2;
+            break;
+        case C2Color::TRANSFER_GAMMA28:
+            ds |= HAL_DATASPACE_TRANSFER_GAMMA2_8;
+            break;
+        case C2Color::TRANSFER_ST2084:
+            ds |= HAL_DATASPACE_TRANSFER_ST2084;
+            break;
+        case C2Color::TRANSFER_HLG:
+            ds |= HAL_DATASPACE_TRANSFER_HLG;
+            break;
+        default:
+            break;
     }
     switch (ca.range) {
-        case C2Color::RANGE_FULL:    ds |= HAL_DATASPACE_RANGE_FULL; break;
-        case C2Color::RANGE_LIMITED: ds |= HAL_DATASPACE_RANGE_LIMITED; break;
-        default: break;
+        case C2Color::RANGE_FULL:
+            ds |= HAL_DATASPACE_RANGE_FULL;
+            break;
+        case C2Color::RANGE_LIMITED:
+            ds |= HAL_DATASPACE_RANGE_LIMITED;
+            break;
+        default:
+            break;
     }
     return ds;
 }
@@ -157,18 +191,36 @@ void OpenC2ColorUtils::ToQdColorMetaData(const C2ColorAspectsStruct& ca,
     out->range = (ca.range == C2Color::RANGE_FULL) ? Range_Full : Range_Limited;
 
     switch (ca.primaries) {
-        case C2Color::PRIMARIES_BT709:        out->colorPrimaries = ColorPrimaries_BT709_5; break;
-        case C2Color::PRIMARIES_BT470_M:      out->colorPrimaries = ColorPrimaries_BT470_6M; break;
-        case C2Color::PRIMARIES_BT601_625:    out->colorPrimaries = ColorPrimaries_BT601_6_625; break;
-        case C2Color::PRIMARIES_BT601_525:    out->colorPrimaries = ColorPrimaries_BT601_6_525; break;
-        case C2Color::PRIMARIES_GENERIC_FILM: out->colorPrimaries = ColorPrimaries_GenericFilm; break;
-        case C2Color::PRIMARIES_BT2020:       out->colorPrimaries = ColorPrimaries_BT2020; break;
-        default:                              out->colorPrimaries = ColorPrimaries_BT709_5; break;
+        case C2Color::PRIMARIES_BT709:
+            out->colorPrimaries = ColorPrimaries_BT709_5;
+            break;
+        case C2Color::PRIMARIES_BT470_M:
+            out->colorPrimaries = ColorPrimaries_BT470_6M;
+            break;
+        case C2Color::PRIMARIES_BT601_625:
+            out->colorPrimaries = ColorPrimaries_BT601_6_625;
+            break;
+        case C2Color::PRIMARIES_BT601_525:
+            out->colorPrimaries = ColorPrimaries_BT601_6_525;
+            break;
+        case C2Color::PRIMARIES_GENERIC_FILM:
+            out->colorPrimaries = ColorPrimaries_GenericFilm;
+            break;
+        case C2Color::PRIMARIES_BT2020:
+            out->colorPrimaries = ColorPrimaries_BT2020;
+            break;
+        default:
+            out->colorPrimaries = ColorPrimaries_BT709_5;
+            break;
     }
 
     switch (ca.transfer) {
-        case C2Color::TRANSFER_LINEAR:  out->transfer = Transfer_Linear; break;
-        case C2Color::TRANSFER_SRGB:    out->transfer = Transfer_sRGB; break;
+        case C2Color::TRANSFER_LINEAR:
+            out->transfer = Transfer_Linear;
+            break;
+        case C2Color::TRANSFER_SRGB:
+            out->transfer = Transfer_sRGB;
+            break;
         case C2Color::TRANSFER_170M:
             if (out->colorPrimaries == ColorPrimaries_BT709_5) {
                 out->transfer = Transfer_sRGB;  // BT.709-5 transfer curve
@@ -178,25 +230,47 @@ void OpenC2ColorUtils::ToQdColorMetaData(const C2ColorAspectsStruct& ca,
                 out->transfer = Transfer_SMPTE_170M;
             }
             break;
-        case C2Color::TRANSFER_GAMMA22: out->transfer = Transfer_Gamma2_2; break;
-        case C2Color::TRANSFER_GAMMA28: out->transfer = Transfer_Gamma2_8; break;
-        case C2Color::TRANSFER_ST2084:  out->transfer = Transfer_SMPTE_ST2084; break;
-        case C2Color::TRANSFER_HLG:     out->transfer = Transfer_HLG; break;
-        default:                        out->transfer = Transfer_SMPTE_170M; break;
+        case C2Color::TRANSFER_GAMMA22:
+            out->transfer = Transfer_Gamma2_2;
+            break;
+        case C2Color::TRANSFER_GAMMA28:
+            out->transfer = Transfer_Gamma2_8;
+            break;
+        case C2Color::TRANSFER_ST2084:
+            out->transfer = Transfer_SMPTE_ST2084;
+            break;
+        case C2Color::TRANSFER_HLG:
+            out->transfer = Transfer_HLG;
+            break;
+        default:
+            out->transfer = Transfer_SMPTE_170M;
+            break;
     }
 
     switch (ca.matrix) {
-        case C2Color::MATRIX_BT709:           out->matrixCoefficients = MatrixCoEff_BT709_5; break;
-        case C2Color::MATRIX_FCC47_73_682:    out->matrixCoefficients = MatrixCoeff_FCC_73_682; break;
+        case C2Color::MATRIX_BT709:
+            out->matrixCoefficients = MatrixCoEff_BT709_5;
+            break;
+        case C2Color::MATRIX_FCC47_73_682:
+            out->matrixCoefficients = MatrixCoeff_FCC_73_682;
+            break;
         case C2Color::MATRIX_BT601:
             out->matrixCoefficients = (ca.primaries == C2Color::PRIMARIES_BT601_625)
                                           ? MatrixCoEff_BT601_6_625
                                           : MatrixCoEff_BT601_6_525;
             break;
-        case C2Color::MATRIX_240M:            out->matrixCoefficients = MatrixCoEff_SMPTE240M; break;
-        case C2Color::MATRIX_BT2020:          out->matrixCoefficients = MatrixCoEff_BT2020; break;
-        case C2Color::MATRIX_BT2020_CONSTANT: out->matrixCoefficients = MatrixCoEff_BT2020Constant; break;
-        default:                              out->matrixCoefficients = MatrixCoEff_BT709_5; break;
+        case C2Color::MATRIX_240M:
+            out->matrixCoefficients = MatrixCoEff_SMPTE240M;
+            break;
+        case C2Color::MATRIX_BT2020:
+            out->matrixCoefficients = MatrixCoEff_BT2020;
+            break;
+        case C2Color::MATRIX_BT2020_CONSTANT:
+            out->matrixCoefficients = MatrixCoEff_BT2020Constant;
+            break;
+        default:
+            out->matrixCoefficients = MatrixCoEff_BT709_5;
+            break;
     }
 
     if (hdrStatic) {
@@ -258,36 +332,80 @@ void OpenC2ColorUtils::FromQdColorMetaData(const ColorMetaData& meta,
             outCa->range = C2Color::RANGE_UNSPECIFIED;
         }
         switch (meta.colorPrimaries) {
-            case ColorPrimaries_BT709_5:     outCa->primaries = C2Color::PRIMARIES_BT709; break;
-            case ColorPrimaries_BT470_6M:    outCa->primaries = C2Color::PRIMARIES_BT470_M; break;
-            case ColorPrimaries_BT601_6_625: outCa->primaries = C2Color::PRIMARIES_BT601_625; break;
-            case ColorPrimaries_BT601_6_525: outCa->primaries = C2Color::PRIMARIES_BT601_525; break;
-            case ColorPrimaries_GenericFilm: outCa->primaries = C2Color::PRIMARIES_GENERIC_FILM; break;
-            case ColorPrimaries_BT2020:      outCa->primaries = C2Color::PRIMARIES_BT2020; break;
-            default:                         outCa->primaries = C2Color::PRIMARIES_UNSPECIFIED; break;
+            case ColorPrimaries_BT709_5:
+                outCa->primaries = C2Color::PRIMARIES_BT709;
+                break;
+            case ColorPrimaries_BT470_6M:
+                outCa->primaries = C2Color::PRIMARIES_BT470_M;
+                break;
+            case ColorPrimaries_BT601_6_625:
+                outCa->primaries = C2Color::PRIMARIES_BT601_625;
+                break;
+            case ColorPrimaries_BT601_6_525:
+                outCa->primaries = C2Color::PRIMARIES_BT601_525;
+                break;
+            case ColorPrimaries_GenericFilm:
+                outCa->primaries = C2Color::PRIMARIES_GENERIC_FILM;
+                break;
+            case ColorPrimaries_BT2020:
+                outCa->primaries = C2Color::PRIMARIES_BT2020;
+                break;
+            default:
+                outCa->primaries = C2Color::PRIMARIES_UNSPECIFIED;
+                break;
         }
         switch (meta.transfer) {
-            case Transfer_Linear:       outCa->transfer = C2Color::TRANSFER_LINEAR; break;
+            case Transfer_Linear:
+                outCa->transfer = C2Color::TRANSFER_LINEAR;
+                break;
             case Transfer_sRGB:
-            case Transfer_sYCC:         outCa->transfer = C2Color::TRANSFER_SRGB; break;
+            case Transfer_sYCC:
+                outCa->transfer = C2Color::TRANSFER_SRGB;
+                break;
             case Transfer_SMPTE_170M:
             case Transfer_BT2020_2_1:
-            case Transfer_BT2020_2_2:   outCa->transfer = C2Color::TRANSFER_170M; break;
-            case Transfer_Gamma2_2:     outCa->transfer = C2Color::TRANSFER_GAMMA22; break;
-            case Transfer_Gamma2_8:     outCa->transfer = C2Color::TRANSFER_GAMMA28; break;
-            case Transfer_SMPTE_ST2084: outCa->transfer = C2Color::TRANSFER_ST2084; break;
-            case Transfer_HLG:          outCa->transfer = C2Color::TRANSFER_HLG; break;
-            default:                    outCa->transfer = C2Color::TRANSFER_UNSPECIFIED; break;
+            case Transfer_BT2020_2_2:
+                outCa->transfer = C2Color::TRANSFER_170M;
+                break;
+            case Transfer_Gamma2_2:
+                outCa->transfer = C2Color::TRANSFER_GAMMA22;
+                break;
+            case Transfer_Gamma2_8:
+                outCa->transfer = C2Color::TRANSFER_GAMMA28;
+                break;
+            case Transfer_SMPTE_ST2084:
+                outCa->transfer = C2Color::TRANSFER_ST2084;
+                break;
+            case Transfer_HLG:
+                outCa->transfer = C2Color::TRANSFER_HLG;
+                break;
+            default:
+                outCa->transfer = C2Color::TRANSFER_UNSPECIFIED;
+                break;
         }
         switch (meta.matrixCoefficients) {
-            case MatrixCoEff_BT709_5:        outCa->matrix = C2Color::MATRIX_BT709; break;
-            case MatrixCoeff_FCC_73_682:     outCa->matrix = C2Color::MATRIX_FCC47_73_682; break;
+            case MatrixCoEff_BT709_5:
+                outCa->matrix = C2Color::MATRIX_BT709;
+                break;
+            case MatrixCoeff_FCC_73_682:
+                outCa->matrix = C2Color::MATRIX_FCC47_73_682;
+                break;
             case MatrixCoEff_BT601_6_625:
-            case MatrixCoEff_BT601_6_525:    outCa->matrix = C2Color::MATRIX_BT601; break;
-            case MatrixCoEff_SMPTE240M:      outCa->matrix = C2Color::MATRIX_240M; break;
-            case MatrixCoEff_BT2020:         outCa->matrix = C2Color::MATRIX_BT2020; break;
-            case MatrixCoEff_BT2020Constant: outCa->matrix = C2Color::MATRIX_BT2020_CONSTANT; break;
-            default:                         outCa->matrix = C2Color::MATRIX_UNSPECIFIED; break;
+            case MatrixCoEff_BT601_6_525:
+                outCa->matrix = C2Color::MATRIX_BT601;
+                break;
+            case MatrixCoEff_SMPTE240M:
+                outCa->matrix = C2Color::MATRIX_240M;
+                break;
+            case MatrixCoEff_BT2020:
+                outCa->matrix = C2Color::MATRIX_BT2020;
+                break;
+            case MatrixCoEff_BT2020Constant:
+                outCa->matrix = C2Color::MATRIX_BT2020_CONSTANT;
+                break;
+            default:
+                outCa->matrix = C2Color::MATRIX_UNSPECIFIED;
+                break;
         }
     }
 
@@ -323,7 +441,10 @@ void OpenC2ColorUtils::WriteDecoderGrallocMetadata(native_handle_t* importedHand
                                                   const C2ColorAspectsStruct& ca,
                                                   const C2HdrStaticMetadataStruct* hdrStatic,
                                                   const std::vector<uint8_t>* hdr10Plus,
-                                                  bool isInterlaced) {
+                                                  bool isInterlaced,
+                                                  float refreshRateHz,
+                                                  int64_t timestampUs,
+                                                  uint32_t frameNumber) {
     if (!importedHandle) return;
     auto* priv = reinterpret_cast<private_handle_t*>(importedHandle);
 
@@ -333,6 +454,14 @@ void OpenC2ColorUtils::WriteDecoderGrallocMetadata(native_handle_t* importedHand
 
     int32_t interlacedFlag = isInterlaced ? 1 : 0;
     ::setMetaData(priv, PP_PARAM_INTERLACED, &interlacedFlag);
+
+    if (refreshRateHz > 0.0f) {
+        ::setMetaData(priv, UPDATE_REFRESH_RATE, &refreshRateHz);
+    }
+    if (timestampUs >= 0) {
+        uint64_t vtNs = static_cast<uint64_t>(timestampUs) * 1000ULL;
+        ::setMetaData(priv, SET_VT_TIMESTAMP, &vtNs);
+    }
 }
 
 bool OpenC2ColorUtils::ReadEncoderGrallocColorMetadata(native_handle_t* importedHandle,
@@ -355,55 +484,186 @@ bool OpenC2ColorUtils::ReadEncoderGrallocVtTimestampUs(native_handle_t* imported
     return false;
 }
 
+bool OpenC2ColorUtils::ReadEncoderGrallocCvpMetadata(native_handle_t* importedHandle,
+                                                     std::vector<uint8_t>* outPayload,
+                                                     uint32_t* outCaptureFpsQ16,
+                                                     uint32_t* outCvpFpsQ16) {
+    if (!importedHandle) return false;
+    auto* priv = reinterpret_cast<private_handle_t*>(importedHandle);
+    CVPMetadata cvp {};
+    if (::getMetaData(priv, GET_CVP_METADATA, &cvp) != 0 || cvp.size == 0) {
+        return false;
+    }
+    const size_t copyLen = std::min<size_t>(cvp.size, sizeof(cvp.payload));
+    if (outPayload) {
+        outPayload->assign(cvp.payload, cvp.payload + copyLen);
+    }
+    if (outCaptureFpsQ16) *outCaptureFpsQ16 = cvp.capture_frame_rate;
+    if (outCvpFpsQ16) *outCvpFpsQ16 = cvp.cvp_frame_rate;
+    return true;
+}
+
+bool OpenC2ColorUtils::ReadEncoderGrallocUbwcStats(native_handle_t* importedHandle,
+                                                   uint32_t* outValidCount) {
+    if (!importedHandle) return false;
+    auto* priv = reinterpret_cast<private_handle_t*>(importedHandle);
+    UBWCStats stats[UBWC_STATS_ARRAY_SIZE] {};
+    if (::getMetaData(priv, GET_UBWC_CR_STATS_INFO, stats) != 0) {
+        return false;
+    }
+    uint32_t valid = 0;
+    for (int i = 0; i < UBWC_STATS_ARRAY_SIZE; ++i) {
+        if (stats[i].bDataValid) ++valid;
+    }
+    if (outValidCount) *outValidCount = valid;
+    return valid > 0;
+}
+
+float OpenC2ColorUtils::QueryMaxDisplayRefreshRateHz() {
+    static const float cached = []() -> float {
+        void* lib = ::dlopen("libdisplayconfig.qti.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return 0.0f;
+
+        // Matches open-source CAF display_config.h (DisplayConfig::ClientInterface / Attributes).
+        struct DisplayAttrs {
+            uint32_t vsync_period;
+            uint32_t x_res;
+            uint32_t y_res;
+            float x_dpi;
+            float y_dpi;
+            int32_t panel_type;
+            bool is_yuv;
+            uint8_t pad[32];
+        };
+        using CreateFn = int (*)(std::string, void*, void**);
+        using DestroyFn = void (*)(void*);
+        using GetCountFn = int (*)(void*, int32_t, uint32_t*);
+        using GetAttrFn = int (*)(void*, uint32_t, int32_t, DisplayAttrs*);
+
+        auto createFn = reinterpret_cast<CreateFn>(::dlsym(
+            lib,
+            "_ZN13DisplayConfig15ClientInterface6CreateENSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPNS_14ConfigCallbackEPPS0_"));
+        auto destroyFn = reinterpret_cast<DestroyFn>(
+            ::dlsym(lib, "_ZN13DisplayConfig15ClientInterface7DestroyEPS0_"));
+        auto getCountFn = reinterpret_cast<GetCountFn>(
+            ::dlsym(lib, "_ZN13DisplayConfig10ClientImpl14GetConfigCountENS_11DisplayTypeEPj"));
+        auto getAttrFn = reinterpret_cast<GetAttrFn>(
+            ::dlsym(lib, "_ZN13DisplayConfig10ClientImpl20GetDisplayAttributesEjNS_11DisplayTypeEPNS_10AttributesE"));
+
+        float maxHz = 0.0f;
+        if (createFn && destroyFn && getCountFn && getAttrFn) {
+            void* client = nullptr;
+            const int cRc = createFn(std::string("OpenC2"), nullptr, &client);
+            OPENC2_DLOG(Caps, "DisplayConfig::Create rc=%d client=%p", cRc, client);
+            if (cRc == 0 && client) {
+                uint32_t count = 0;
+                constexpr int32_t kDisplayPrimary = 1;  // DisplayType::kPrimary (0 = kInvalid)
+                const int nRc = getCountFn(client, kDisplayPrimary, &count);
+                OPENC2_DLOG(Caps, "DisplayConfig::GetConfigCount rc=%d count=%u", nRc, count);
+                if (nRc == 0 && count > 0 && count <= 64u) {
+                    for (uint32_t i = 0; i < count; ++i) {
+                        DisplayAttrs attrs {};
+                        const int aRc = getAttrFn(client, i, kDisplayPrimary, &attrs);
+                        OPENC2_DLOG(Caps, "DisplayConfig[%u] rc=%d vsync=%u %ux%u",
+                                    i, aRc, attrs.vsync_period, attrs.x_res, attrs.y_res);
+                        if (aRc == 0 && attrs.vsync_period > 0) {
+                            const float hz = 1e9f / static_cast<float>(attrs.vsync_period);
+                            if (hz > maxHz && hz <= 240.0f) maxHz = hz;
+                        }
+                    }
+                }
+                destroyFn(client);
+            }
+        } else {
+            OPENC2_DLOG(Caps, "DisplayConfig symbols missing: create=%p destroy=%p count=%p attr=%p",
+                        reinterpret_cast<void*>(createFn), reinterpret_cast<void*>(destroyFn),
+                        reinterpret_cast<void*>(getCountFn), reinterpret_cast<void*>(getAttrFn));
+        }
+        ::dlclose(lib);
+        return maxHz;
+    }();
+    return cached;
+}
+
 int32_t OpenC2ColorUtils::C2PrimariesToIso(C2Color::primaries_t p) {
     switch (p) {
-        case C2Color::PRIMARIES_BT709:        return IsoColor::PRIMARIES_BT709;
-        case C2Color::PRIMARIES_BT470_M:      return IsoColor::PRIMARIES_BT470_M;
-        case C2Color::PRIMARIES_BT601_625:    return IsoColor::PRIMARIES_BT601_625;
-        case C2Color::PRIMARIES_BT601_525:    return IsoColor::PRIMARIES_BT601_525;
-        case C2Color::PRIMARIES_GENERIC_FILM: return IsoColor::PRIMARIES_GENERIC_FILM;
-        case C2Color::PRIMARIES_BT2020:       return IsoColor::PRIMARIES_BT2020;
-        default:                              return IsoColor::PRIMARIES_UNSPECIFIED;
+        case C2Color::PRIMARIES_BT709:
+            return IsoColor::PRIMARIES_BT709;
+        case C2Color::PRIMARIES_BT470_M:
+            return IsoColor::PRIMARIES_BT470_M;
+        case C2Color::PRIMARIES_BT601_625:
+            return IsoColor::PRIMARIES_BT601_625;
+        case C2Color::PRIMARIES_BT601_525:
+            return IsoColor::PRIMARIES_BT601_525;
+        case C2Color::PRIMARIES_GENERIC_FILM:
+            return IsoColor::PRIMARIES_GENERIC_FILM;
+        case C2Color::PRIMARIES_BT2020:
+            return IsoColor::PRIMARIES_BT2020;
+        default:
+            return IsoColor::PRIMARIES_UNSPECIFIED;
     }
 }
 
 int32_t OpenC2ColorUtils::C2TransferToIso(C2Color::transfer_t t) {
     switch (t) {
-        case C2Color::TRANSFER_LINEAR:  return IsoColor::TRANSFER_LINEAR;
-        case C2Color::TRANSFER_SRGB:    return IsoColor::TRANSFER_SRGB;
-        case C2Color::TRANSFER_170M:    return IsoColor::TRANSFER_SMPTE_170M;
-        case C2Color::TRANSFER_GAMMA22: return IsoColor::TRANSFER_GAMMA22;
-        case C2Color::TRANSFER_GAMMA28: return IsoColor::TRANSFER_GAMMA28;
-        case C2Color::TRANSFER_ST2084:  return IsoColor::TRANSFER_ST2084;
-        case C2Color::TRANSFER_HLG:     return IsoColor::TRANSFER_HLG;
-        default:                        return IsoColor::TRANSFER_UNSPECIFIED;
+        case C2Color::TRANSFER_LINEAR:
+            return IsoColor::TRANSFER_LINEAR;
+        case C2Color::TRANSFER_SRGB:
+            return IsoColor::TRANSFER_SRGB;
+        case C2Color::TRANSFER_170M:
+            return IsoColor::TRANSFER_SMPTE_170M;
+        case C2Color::TRANSFER_GAMMA22:
+            return IsoColor::TRANSFER_GAMMA22;
+        case C2Color::TRANSFER_GAMMA28:
+            return IsoColor::TRANSFER_GAMMA28;
+        case C2Color::TRANSFER_ST2084:
+            return IsoColor::TRANSFER_ST2084;
+        case C2Color::TRANSFER_HLG:
+            return IsoColor::TRANSFER_HLG;
+        default:
+            return IsoColor::TRANSFER_UNSPECIFIED;
     }
 }
 
 int32_t OpenC2ColorUtils::C2MatrixToIso(C2Color::matrix_t m) {
     switch (m) {
-        case C2Color::MATRIX_BT709:           return IsoColor::MATRIX_BT709;
-        case C2Color::MATRIX_FCC47_73_682:    return IsoColor::MATRIX_FCC47_73_682;
-        case C2Color::MATRIX_BT601:           return IsoColor::MATRIX_BT601_525;
-        case C2Color::MATRIX_240M:            return IsoColor::MATRIX_SMPTE_240M;
-        case C2Color::MATRIX_BT2020:          return IsoColor::MATRIX_BT2020;
-        case C2Color::MATRIX_BT2020_CONSTANT: return IsoColor::MATRIX_BT2020_CONSTANT;
-        default:                              return IsoColor::MATRIX_UNSPECIFIED;
+        case C2Color::MATRIX_BT709:
+            return IsoColor::MATRIX_BT709;
+        case C2Color::MATRIX_FCC47_73_682:
+            return IsoColor::MATRIX_FCC47_73_682;
+        case C2Color::MATRIX_BT601:
+            return IsoColor::MATRIX_BT601_525;
+        case C2Color::MATRIX_240M:
+            return IsoColor::MATRIX_SMPTE_240M;
+        case C2Color::MATRIX_BT2020:
+            return IsoColor::MATRIX_BT2020;
+        case C2Color::MATRIX_BT2020_CONSTANT:
+            return IsoColor::MATRIX_BT2020_CONSTANT;
+        default:
+            return IsoColor::MATRIX_UNSPECIFIED;
     }
 }
 
 C2Color::primaries_t OpenC2ColorUtils::IsoPrimariesToC2(uint32_t iso) {
     switch (static_cast<int32_t>(iso)) {
-        case IsoColor::PRIMARIES_BT709:        return C2Color::PRIMARIES_BT709;
-        case IsoColor::PRIMARIES_BT470_M:      return C2Color::PRIMARIES_BT470_M;
-        case IsoColor::PRIMARIES_BT601_625:    return C2Color::PRIMARIES_BT601_625;
+        case IsoColor::PRIMARIES_BT709:
+            return C2Color::PRIMARIES_BT709;
+        case IsoColor::PRIMARIES_BT470_M:
+            return C2Color::PRIMARIES_BT470_M;
+        case IsoColor::PRIMARIES_BT601_625:
+            return C2Color::PRIMARIES_BT601_625;
         case IsoColor::PRIMARIES_BT601_525:
-        case IsoColor::PRIMARIES_SMPTE_240M:   return C2Color::PRIMARIES_BT601_525;
-        case IsoColor::PRIMARIES_GENERIC_FILM: return C2Color::PRIMARIES_GENERIC_FILM;
-        case IsoColor::PRIMARIES_BT2020:       return C2Color::PRIMARIES_BT2020;
+        case IsoColor::PRIMARIES_SMPTE_240M:
+            return C2Color::PRIMARIES_BT601_525;
+        case IsoColor::PRIMARIES_GENERIC_FILM:
+            return C2Color::PRIMARIES_GENERIC_FILM;
+        case IsoColor::PRIMARIES_BT2020:
+            return C2Color::PRIMARIES_BT2020;
         case IsoColor::PRIMARIES_RESERVED:
-        case IsoColor::PRIMARIES_UNSPECIFIED:  return C2Color::PRIMARIES_UNSPECIFIED;
-        default:                               return C2Color::PRIMARIES_OTHER;
+        case IsoColor::PRIMARIES_UNSPECIFIED:
+            return C2Color::PRIMARIES_UNSPECIFIED;
+        default:
+            return C2Color::PRIMARIES_OTHER;
     }
 }
 
@@ -412,32 +672,50 @@ C2Color::transfer_t OpenC2ColorUtils::IsoTransferToC2(uint32_t iso) {
         case IsoColor::TRANSFER_BT709:
         case IsoColor::TRANSFER_SMPTE_170M:
         case IsoColor::TRANSFER_BT2020_10BIT:
-        case IsoColor::TRANSFER_BT2020_12BIT:  return C2Color::TRANSFER_170M;
-        case IsoColor::TRANSFER_GAMMA22:       return C2Color::TRANSFER_GAMMA22;
-        case IsoColor::TRANSFER_GAMMA28:       return C2Color::TRANSFER_GAMMA28;
-        case IsoColor::TRANSFER_SMPTE_240M:    return C2Color::TRANSFER_240M;
-        case IsoColor::TRANSFER_LINEAR:        return C2Color::TRANSFER_LINEAR;
-        case IsoColor::TRANSFER_SRGB:          return C2Color::TRANSFER_SRGB;
-        case IsoColor::TRANSFER_ST2084:        return C2Color::TRANSFER_ST2084;
-        case IsoColor::TRANSFER_HLG:           return C2Color::TRANSFER_HLG;
+        case IsoColor::TRANSFER_BT2020_12BIT:
+            return C2Color::TRANSFER_170M;
+        case IsoColor::TRANSFER_GAMMA22:
+            return C2Color::TRANSFER_GAMMA22;
+        case IsoColor::TRANSFER_GAMMA28:
+            return C2Color::TRANSFER_GAMMA28;
+        case IsoColor::TRANSFER_SMPTE_240M:
+            return C2Color::TRANSFER_240M;
+        case IsoColor::TRANSFER_LINEAR:
+            return C2Color::TRANSFER_LINEAR;
+        case IsoColor::TRANSFER_SRGB:
+            return C2Color::TRANSFER_SRGB;
+        case IsoColor::TRANSFER_ST2084:
+            return C2Color::TRANSFER_ST2084;
+        case IsoColor::TRANSFER_HLG:
+            return C2Color::TRANSFER_HLG;
         case IsoColor::TRANSFER_RESERVED:
-        case IsoColor::TRANSFER_UNSPECIFIED:   return C2Color::TRANSFER_UNSPECIFIED;
-        default:                               return C2Color::TRANSFER_OTHER;
+        case IsoColor::TRANSFER_UNSPECIFIED:
+            return C2Color::TRANSFER_UNSPECIFIED;
+        default:
+            return C2Color::TRANSFER_OTHER;
     }
 }
 
 C2Color::matrix_t OpenC2ColorUtils::IsoMatrixToC2(uint32_t iso) {
     switch (static_cast<int32_t>(iso)) {
-        case IsoColor::MATRIX_BT709:           return C2Color::MATRIX_BT709;
-        case IsoColor::MATRIX_FCC47_73_682:    return C2Color::MATRIX_FCC47_73_682;
+        case IsoColor::MATRIX_BT709:
+            return C2Color::MATRIX_BT709;
+        case IsoColor::MATRIX_FCC47_73_682:
+            return C2Color::MATRIX_FCC47_73_682;
         case IsoColor::MATRIX_BT470_625:
-        case IsoColor::MATRIX_BT601_525:       return C2Color::MATRIX_BT601;
-        case IsoColor::MATRIX_SMPTE_240M:      return C2Color::MATRIX_240M;
-        case IsoColor::MATRIX_BT2020:          return C2Color::MATRIX_BT2020;
-        case IsoColor::MATRIX_BT2020_CONSTANT: return C2Color::MATRIX_BT2020_CONSTANT;
+        case IsoColor::MATRIX_BT601_525:
+            return C2Color::MATRIX_BT601;
+        case IsoColor::MATRIX_SMPTE_240M:
+            return C2Color::MATRIX_240M;
+        case IsoColor::MATRIX_BT2020:
+            return C2Color::MATRIX_BT2020;
+        case IsoColor::MATRIX_BT2020_CONSTANT:
+            return C2Color::MATRIX_BT2020_CONSTANT;
         case IsoColor::MATRIX_IDENTITY:
-        case IsoColor::MATRIX_UNSPECIFIED:     return C2Color::MATRIX_UNSPECIFIED;
-        default:                               return C2Color::MATRIX_OTHER;
+        case IsoColor::MATRIX_UNSPECIFIED:
+            return C2Color::MATRIX_UNSPECIFIED;
+        default:
+            return C2Color::MATRIX_OTHER;
     }
 }
 

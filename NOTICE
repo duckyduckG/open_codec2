@@ -1,10 +1,16 @@
 OpenC2
 Copyright 2026 Aman <duckyduckg65@gmail.com>
 
-Aman's original OpenC2 contributions are licensed under the Apache License,
-Version 2.0, included in LICENSE. They are provided on an "AS IS" BASIS,
+Aman's original OpenC2 source code (src/, include/, Android.bp) is an
+independent open-source Codec2 HAL implementation licensed under the Apache
+License, Version 2.0, included in LICENSE. It is provided on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
-This distribution includes OMX and other third-party material. Existing
-copyright notices and license terms in those files continue to apply,
-including to third-party portions of files modified for OpenC2.
+Third-party components and notices:
+- Linux kernel VIDC UAPI headers (include/uapi/msm_vidc_utils.h and
+  include/uapi/msm_media_info.h): Copyright (c) 2019-2020 The Linux Foundation,
+  licensed under GPL-2.0 WITH Linux-syscall-note.
+- Board media codec XMLs, system properties XMLs, and seccomp policies
+  (configs/): derived from open-source AOSP / Code Aurora / CodeLinaro
+  configurations under Apache-2.0 and BSD-3-Clause licenses. Existing copyright
+  notices and license terms in those files continue to apply.

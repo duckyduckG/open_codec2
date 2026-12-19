@@ -7,23 +7,22 @@
  * See LICENSE for the full license text.
  */
 
+// Convert RGB surfaces for encoding and read back compressed decoder frames.
+
 #define LOG_TAG "OpenC2C2d"
 
 #include "OpenC2C2d.h"
+#include "OpenC2Alloc.h"
+#include "OpenC2BufferAlignment.h"
 #include "OpenC2V4l2.h"
 
+#include <dlfcn.h>
 #include <gr_priv_handle.h>
+#include <chrono>
 #include <linux/msm_kgsl.h>
 #include <linux/videodev2.h>
-#include <log/log.h>
-#ifdef VIDC_MSMNILE_HEADER
-#include <vidc_gen3meta/media/msm_media_info.h>
-#include <vidc_gen3meta/media/msm_vidc_utils.h>
-#else
-#include <vidc/media/msm_media_info.h>
-#include <vidc/media/msm_vidc_utils.h>
-#endif
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -33,60 +32,84 @@ namespace openc2 {
 
 namespace {
 
-static uint32_t CalcDstStride(OpenC2C2d::OutputMode mode, uint32_t width) {
-    switch (mode) {
-        case OpenC2C2d::OutputMode::NV12_512:
-            return VENUS_Y_STRIDE(COLOR_FMT_NV12_512, width);
-        case OpenC2C2d::OutputMode::NV12_128M:
-            return VENUS_Y_STRIDE(COLOR_FMT_NV12, width);
-        case OpenC2C2d::OutputMode::NV12_UBWC:
-        default:
-            return VENUS_Y_STRIDE(COLOR_FMT_NV12_UBWC, width);
+// A surface is created only when all entry points are available. Keep the
+// library loaded for the lifetime of the process, including codec teardown.
+struct C2dApi {
+    decltype(&::c2dCreateSurface) createSurface = nullptr;
+    decltype(&::c2dDestroySurface) destroySurface = nullptr;
+    decltype(&::c2dUpdateSurface) updateSurface = nullptr;
+    decltype(&::c2dMapAddr) mapAddr = nullptr;
+    decltype(&::c2dUnMapAddr) unMapAddr = nullptr;
+    decltype(&::c2dDraw) draw = nullptr;
+    decltype(&::c2dFinish) finish = nullptr;
+
+    C2dApi() {
+        void* handle = dlopen("libC2D2.so", RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            OPENC2_WARN("C2D unavailable: %s", dlerror());
+            return;
+        }
+        createSurface = reinterpret_cast<decltype(createSurface)>(dlsym(handle, "c2dCreateSurface"));
+        destroySurface = reinterpret_cast<decltype(destroySurface)>(dlsym(handle, "c2dDestroySurface"));
+        updateSurface = reinterpret_cast<decltype(updateSurface)>(dlsym(handle, "c2dUpdateSurface"));
+        mapAddr = reinterpret_cast<decltype(mapAddr)>(dlsym(handle, "c2dMapAddr"));
+        unMapAddr = reinterpret_cast<decltype(unMapAddr)>(dlsym(handle, "c2dUnMapAddr"));
+        draw = reinterpret_cast<decltype(draw)>(dlsym(handle, "c2dDraw"));
+        finish = reinterpret_cast<decltype(finish)>(dlsym(handle, "c2dFinish"));
+        if (!createSurface || !destroySurface || !updateSurface || !mapAddr ||
+            !unMapAddr || !draw || !finish) {
+            OPENC2_WARN("Incomplete C2D API, disabling GPU conversion");
+            createSurface = nullptr;
+            dlclose(handle);
+        }
     }
+};
+
+const C2dApi& c2d() {
+    static const C2dApi api;
+    return api;
 }
 
-static uint32_t CalcDstYSize(OpenC2C2d::OutputMode mode, uint32_t width, uint32_t height) {
-    switch (mode) {
-        case OpenC2C2d::OutputMode::NV12_512:
-            return VENUS_Y_STRIDE(COLOR_FMT_NV12_512, width) *
-                   VENUS_Y_SCANLINES(COLOR_FMT_NV12_512, height);
-        case OpenC2C2d::OutputMode::NV12_128M:
-            return VENUS_Y_STRIDE(COLOR_FMT_NV12, width) *
-                   VENUS_Y_SCANLINES(COLOR_FMT_NV12, height);
-        case OpenC2C2d::OutputMode::NV12_UBWC:
-        default:
-            // Venus UBWC Y plane and Y metadata are always 4KB-aligned in hardware
-            // (matches SZ_4K in msm_media_info.h; avoids PAGE_SIZE which is undefined on arm64).
-            return MSM_MEDIA_ALIGN(VENUS_Y_STRIDE(COLOR_FMT_NV12_UBWC, width) *
-                                       VENUS_Y_SCANLINES(COLOR_FMT_NV12_UBWC, height),
-                                   4096u) +
-                   MSM_MEDIA_ALIGN(VENUS_Y_META_STRIDE(COLOR_FMT_NV12_UBWC, width) *
-                                       VENUS_Y_META_SCANLINES(COLOR_FMT_NV12_UBWC, height),
-                                   4096u);
-    }
+template <typename... Args>
+C2D_STATUS createSurface(Args... args) {
+    const auto create = c2d().createSurface;
+    return create ? create(args...) : C2D_STATUS_NOT_SUPPORTED;
 }
 
-static uint32_t CalcDstSize(OpenC2C2d::OutputMode mode, uint32_t width, uint32_t height) {
+static YuvLayout dstLayout(OpenC2C2d::OutputMode mode, uint32_t width, uint32_t height) {
     switch (mode) {
-        case OpenC2C2d::OutputMode::NV12_512:
-            return VENUS_BUFFER_SIZE(COLOR_FMT_NV12_512, width, height);
-        case OpenC2C2d::OutputMode::NV12_128M:
-            return VENUS_BUFFER_SIZE(COLOR_FMT_NV12, width, height);
+        case OpenC2C2d::OutputMode::NV12:
+        case OpenC2C2d::OutputMode::NV21:
+            return yuvLayout(width, height, Packing::Venus);
+        case OpenC2C2d::OutputMode::YV12: {
+            const uint32_t yStride = (width + 15u) & ~15u;
+            const uint32_t cStride = ((yStride / 2u) + 15u) & ~15u;
+            const uint32_t ySize = yStride * height;
+            const uint32_t cSize = cStride * ((height + 1u) / 2u);
+            return YuvLayout{yStride, height, (height + 1u) / 2u, ySize, ySize + 2u * cSize};
+        }
+        case OpenC2C2d::OutputMode::Heif:
+            return nv12PortLayout(width, height, PixFmt::HAL_NV12_HEIF);
+        case OpenC2C2d::OutputMode::TP10_UBWC:
+            return yuvLayout(width, height, Packing::Tp10Ubwc);
+        case OpenC2C2d::OutputMode::P010:
+            return yuvLayout(width, height, Packing::P010);
         case OpenC2C2d::OutputMode::NV12_UBWC:
-        default:
-            return VENUS_BUFFER_SIZE(COLOR_FMT_NV12_UBWC, width, height);
+            return yuvLayout(width, height, Packing::Ubwc);
     }
+    return {};
 }
 
 // Fast integer BT.601 RGBA_8888 -> Venus linear NV12 fallback
 // Used ONLY for non-UBWC RGBA_8888 if GPU C2D surface setup fails.
 static void ConvertLinearRgbaToVenusNv12Cpu(const uint8_t* rgba, uint32_t srcStridePx,
                                             uint8_t* nv12, uint32_t width, uint32_t height,
-                                            bool fullRange) {
-    const uint32_t dstStride = VENUS_Y_STRIDE(COLOR_FMT_NV12, width);
-    const uint32_t dstScanlines = VENUS_Y_SCANLINES(COLOR_FMT_NV12, height);
+                                            bool fullRange, OpenC2C2d::OutputMode mode) {
+    const auto layout = dstLayout(mode, width, height);
+    if (!layout.bytes) return;
+    const uint32_t dstStride = layout.stride;
     uint8_t* yPlane = nv12;
-    uint8_t* uvPlane = nv12 + static_cast<size_t>(dstStride) * dstScanlines;
+    uint8_t* uvPlane = nv12 + layout.uvOffset;
     const uint32_t srcRowBytes = srcStridePx * 4u;
 
     for (uint32_t y = 0; y < height; ++y) {
@@ -141,9 +164,6 @@ void OpenC2C2d::enableSecureContext(bool enable) {
 void OpenC2C2d::setRotation(int32_t rotationDegrees) {
     std::lock_guard<std::mutex> lk(mLock);
     // C2D rotates counter-clockwise whereas Android rotates clockwise (swap 90 <-> 270).
-    static constexpr int32_t kRotate90 = 90;
-    static constexpr int32_t kRotate180 = 180;
-    static constexpr int32_t kRotate270 = 270;
     switch (rotationDegrees) {
         case kRotate90:
             mRotation = C2D_TARGET_ROTATE_270;
@@ -160,15 +180,36 @@ void OpenC2C2d::setRotation(int32_t rotationDegrees) {
     }
 }
 
+void OpenC2C2d::setMirror(int32_t mirrorMode) {
+    std::lock_guard<std::mutex> lk(mLock);
+    uint32_t flags = 0;
+    if (mirrorMode == 1 || mirrorMode == 3) flags |= C2D_TARGET_MIRROR_H;
+    if (mirrorMode == 2 || mirrorMode == 3) flags |= C2D_TARGET_MIRROR_V;
+    mMirror = flags;
+}
+
+void OpenC2C2d::clearDstGpuMapsLocked() {
+    const auto unmap = c2d().unMapAddr;
+    for (auto& [inode, entry] : mDstGpuMaps) {
+        if (unmap && entry.gpuAddr) {
+            unmap(entry.gpuAddr);
+        }
+    }
+    mDstGpuMaps.clear();
+}
+
 void OpenC2C2d::clearSurfacesLocked() {
+    clearDstGpuMapsLocked();
     if (mSrcSurface) {
-        ::c2dDestroySurface(mSrcSurface);
+        c2d().destroySurface(mSrcSurface);
         mSrcSurface = 0;
     }
     if (mDstSurface) {
-        ::c2dDestroySurface(mDstSurface);
+        c2d().destroySurface(mDstSurface);
         mDstSurface = 0;
     }
+    mConfigured = false;
+    mSrcBufSize = 0;
     std::memset(&mSrcRgbDef, 0, sizeof(mSrcRgbDef));
     std::memset(&mSrcYuvDef, 0, sizeof(mSrcYuvDef));
     std::memset(&mDstYuvDef, 0, sizeof(mDstYuvDef));
@@ -208,9 +249,10 @@ bool OpenC2C2d::needsYuvReconfig(uint32_t width, uint32_t height, bool interlace
 bool OpenC2C2d::DeinterlaceVenusNv12Cpu(const uint8_t* src, uint8_t* dst,
                                         uint32_t width, uint32_t height) {
     if (!src || !dst || width == 0 || height == 0) return false;
-    const uint32_t stride = VENUS_Y_STRIDE(COLOR_FMT_NV12, width);
-    const uint32_t scanlines = VENUS_Y_SCANLINES(COLOR_FMT_NV12, height);
-    const size_t yPlaneBytes = static_cast<size_t>(stride) * scanlines;
+    const auto layout = dstLayout(OutputMode::NV12, width, height);
+    if (!layout.bytes) return false;
+    const uint32_t stride = layout.stride;
+    const size_t yPlaneBytes = layout.uvOffset;
 
     // Top-field bob deinterlace on Y plane: copy even rows, vertically interpolate odd rows.
     for (uint32_t y = 0; y < height; y += 2u) {
@@ -257,9 +299,11 @@ bool OpenC2C2d::configureYuvToYuv(uint32_t width, uint32_t height, bool interlac
 
     clearSurfacesLocked();
 
-    const uint32_t stride = CalcDstStride(OutputMode::NV12_128M, width);
-    const uint32_t bufSize = CalcDstSize(OutputMode::NV12_128M, width, height);
-    const uint32_t ySize = CalcDstYSize(OutputMode::NV12_128M, width, height);
+    const auto layout = dstLayout(OutputMode::NV12, width, height);
+    if (!layout.bytes) return false;
+    const uint32_t stride = layout.stride;
+    const uint32_t bufSize = layout.bytes;
+    const uint32_t ySize = layout.uvOffset;
 
     static constexpr uint32_t kC2dSurfaceProtected = (1u << 5);  // Protected/secure surface flag
     const uint32_t secFlag = mSecureContext ? kC2dSurfaceProtected : 0u;
@@ -283,10 +327,10 @@ bool OpenC2C2d::configureYuvToYuv(uint32_t width, uint32_t height, bool interlac
 
     mDstYuvDef = mSrcYuvDef;
 
-    C2D_STATUS srcSt = ::c2dCreateSurface(&mSrcSurface, C2D_SOURCE, yuvSurfType, &mSrcYuvDef);
+    C2D_STATUS srcSt = createSurface(&mSrcSurface, C2D_SOURCE, yuvSurfType, &mSrcYuvDef);
     C2D_STATUS dstSt = C2D_STATUS_NOT_SUPPORTED;
     if (srcSt == C2D_STATUS_OK) {
-        dstSt = ::c2dCreateSurface(&mDstSurface, C2D_TARGET, yuvSurfType, &mDstYuvDef);
+        dstSt = createSurface(&mDstSurface, C2D_TARGET, yuvSurfType, &mDstYuvDef);
     }
 
     if (srcSt == C2D_STATUS_OK && dstSt == C2D_STATUS_OK && bufSize > 0) {
@@ -315,19 +359,19 @@ bool OpenC2C2d::configureYuvToYuv(uint32_t width, uint32_t height, bool interlac
         mHeight = height;
         mDstWidth = width;
         mDstHeight = height;
-        mOutputMode = OutputMode::NV12_128M;
+        mOutputMode = OutputMode::NV12;
         mV4l2OutFmt = V4L2_PIX_FMT_NV12;
         mSrcBufSize = bufSize;
         mOutputBufSize = bufSize;
         mSrcYSize = ySize;
         mDstYSize = ySize;
 
-        ALOGD("C2D GPU YUV configured: NV12 %ux%u interlaced=%d secure=%d outSize=%u",
+        OPENC2_DEBUG("C2D GPU YUV configured: NV12 %ux%u interlaced=%d secure=%d outSize=%u",
               width, height, interlaced ? 1 : 0, mSecureContext ? 1 : 0, mOutputBufSize);
         return true;
     }
 
-    ALOGW("Direct libC2D2 YUV surface creation failed (srcSt=%d dstSt=%d %ux%u)",
+    OPENC2_WARN("Direct libC2D2 YUV surface creation failed (srcSt=%d dstSt=%d %ux%u)",
           static_cast<int>(srcSt), static_cast<int>(dstSt), width, height);
     clearSurfacesLocked();
 
@@ -341,13 +385,13 @@ bool OpenC2C2d::configureYuvToYuv(uint32_t width, uint32_t height, bool interlac
         mHeight = height;
         mDstWidth = width;
         mDstHeight = height;
-        mOutputMode = OutputMode::NV12_128M;
+        mOutputMode = OutputMode::NV12;
         mV4l2OutFmt = V4L2_PIX_FMT_NV12;
         mSrcBufSize = bufSize;
         mOutputBufSize = bufSize;
         mSrcYSize = ySize;
         mDstYSize = ySize;
-        ALOGW("Falling back to CPU bob-deinterlace: NV12 %ux%u outSize=%u",
+        OPENC2_WARN("Falling back to CPU bob-deinterlace: NV12 %ux%u outSize=%u",
               width, height, mOutputBufSize);
         return true;
     }
@@ -365,18 +409,17 @@ bool OpenC2C2d::configureUbwcNv12ToLinearNv12(uint32_t width, uint32_t height, b
     // Matches msm_media_info.h (interlaced UBWC stores two stacked (height+1)>>1 fields)
     // and C2D interlaced surface configuration.
     const uint32_t srcH = interlaced ? ((height + 1u) >> 1) : height;
-    const uint32_t srcStride = VENUS_Y_STRIDE(COLOR_FMT_NV12_UBWC, width);
-    const uint32_t srcYSize =
-        MSM_MEDIA_ALIGN(srcStride * VENUS_Y_SCANLINES(COLOR_FMT_NV12_UBWC, srcH), 4096u) +
-        MSM_MEDIA_ALIGN(VENUS_Y_META_STRIDE(COLOR_FMT_NV12_UBWC, width) *
-                            VENUS_Y_META_SCANLINES(COLOR_FMT_NV12_UBWC, srcH),
-                        4096u);
-    const uint32_t srcBufSize = VENUS_BUFFER_SIZE_USED(
-        COLOR_FMT_NV12_UBWC, width, height, interlaced ? 1u : 0u);
+    const auto source = ubwcReadbackLayout(width, height, interlaced);
+    if (!source.bytes) return false;
+    const uint32_t srcStride = source.stride;
+    const uint32_t srcYSize = source.uvOffset;
+    const uint32_t srcBufSize = source.bytes;
 
-    const uint32_t dstStride = CalcDstStride(OutputMode::NV12_128M, width);
-    const uint32_t dstBufSize = CalcDstSize(OutputMode::NV12_128M, width, height);
-    const uint32_t dstYSize = CalcDstYSize(OutputMode::NV12_128M, width, height);
+    const auto layout = dstLayout(OutputMode::NV12, width, height);
+    if (!layout.bytes) return false;
+    const uint32_t dstStride = layout.stride;
+    const uint32_t dstBufSize = layout.bytes;
+    const uint32_t dstYSize = layout.uvOffset;
 
     static constexpr uint32_t kC2dSurfaceProtected = (1u << 5);
     const uint32_t secFlag = mSecureContext ? kC2dSurfaceProtected : 0u;
@@ -409,10 +452,10 @@ bool OpenC2C2d::configureUbwcNv12ToLinearNv12(uint32_t width, uint32_t height, b
     mDstYuvDef.phys2 = nullptr;
     mDstYuvDef.stride2 = static_cast<int32>(dstStride);
 
-    C2D_STATUS srcSt = ::c2dCreateSurface(&mSrcSurface, C2D_SOURCE, yuvSurfType, &mSrcYuvDef);
+    C2D_STATUS srcSt = createSurface(&mSrcSurface, C2D_SOURCE, yuvSurfType, &mSrcYuvDef);
     C2D_STATUS dstSt = C2D_STATUS_NOT_SUPPORTED;
     if (srcSt == C2D_STATUS_OK) {
-        dstSt = ::c2dCreateSurface(&mDstSurface, C2D_TARGET, yuvSurfType, &mDstYuvDef);
+        dstSt = createSurface(&mDstSurface, C2D_TARGET, yuvSurfType, &mDstYuvDef);
     }
 
     if (srcSt == C2D_STATUS_OK && dstSt == C2D_STATUS_OK && dstBufSize > 0) {
@@ -439,19 +482,19 @@ bool OpenC2C2d::configureUbwcNv12ToLinearNv12(uint32_t width, uint32_t height, b
         mHeight = height;
         mDstWidth = width;
         mDstHeight = height;
-        mOutputMode = OutputMode::NV12_128M;
+        mOutputMode = OutputMode::NV12;
         mV4l2OutFmt = V4L2_PIX_FMT_NV12;
         mSrcBufSize = srcBufSize;
         mOutputBufSize = dstBufSize;
         mSrcYSize = srcYSize;
         mDstYSize = dstYSize;
 
-        ALOGD("C2D GPU UBWC->NV12 configured: %ux%u (srcH=%u interlaced=%d srcSize=%u dstSize=%u)",
+        OPENC2_DEBUG("C2D GPU UBWC->NV12 configured: %ux%u (srcH=%u interlaced=%d srcSize=%u dstSize=%u)",
               width, height, srcH, interlaced ? 1 : 0, mSrcBufSize, mOutputBufSize);
         return true;
     }
 
-    ALOGW("Direct libC2D2 UBWC->NV12 surface creation failed (srcSt=%d dstSt=%d %ux%u)",
+    OPENC2_WARN("Direct libC2D2 UBWC->NV12 surface creation failed (srcSt=%d dstSt=%d %ux%u)",
           static_cast<int>(srcSt), static_cast<int>(dstSt), width, height);
     clearSurfacesLocked();
     mConfigured = false;
@@ -459,25 +502,22 @@ bool OpenC2C2d::configureUbwcNv12ToLinearNv12(uint32_t width, uint32_t height, b
 }
 
 bool OpenC2C2d::needsReconfig(uint32_t width, uint32_t height,
-                             uint32_t srcStridePixels, int32_t privateHandleFlags) const {
+                             uint32_t srcStridePixels, int32_t privateHandleFlags, uint32_t srcRows) const {
     std::lock_guard<std::mutex> lk(mLock);
     if (!mConfigured || mYuvMode) return true;
     const int32_t ubwcMask = private_handle_t::PRIV_FLAGS_UBWC_ALIGNED |
                              private_handle_t::PRIV_FLAGS_UBWC_ALIGNED_PI;
     const bool isUbwcSrc = (privateHandleFlags & ubwcMask) != 0;
-    const uint32_t effStridePx = isUbwcSrc
-        ? (VENUS_RGB_STRIDE(COLOR_FMT_RGBA8888_UBWC, width) / 4u)
-        : ((srcStridePixels >= width)
-               ? srcStridePixels
-               : (VENUS_RGB_STRIDE(COLOR_FMT_RGBA8888, width) / 4u));
-    return mWidth != width || mHeight != height ||
-           mSrcStridePixels != effStridePx ||
+    const auto rgb = c2dLayout(width, height, isUbwcSrc ? PixFmt::RGBA_UBWC : PixFmt::HAL_RGBA_8888,
+                               srcStridePixels, srcRows);
+    return mWidth != width || mHeight != height || mSrcBufSize != rgb.bytes ||
+           mSrcStridePixels != rgb.stride / 4 ||
            (mFlags & ubwcMask) != (privateHandleFlags & ubwcMask);
 }
 
 bool OpenC2C2d::configureRgbaToYuv(uint32_t width, uint32_t height,
                                   uint32_t srcStridePixels, int32_t privateHandleFlags,
-                                  OutputMode preferredOutput, bool fullRange) {
+                                  OutputMode preferredOutput, bool fullRange, uint32_t srcRows) {
     if (width == 0 || height == 0) return false;
     std::lock_guard<std::mutex> lk(mLock);
 
@@ -489,15 +529,10 @@ bool OpenC2C2d::configureRgbaToYuv(uint32_t width, uint32_t height,
     const int32_t effectiveFlags =
         privateHandleFlags | (fullRange ? private_handle_t::PRIV_FLAGS_ITU_R_601_FR : 0);
 
-    // Calculate C2D surface stride (256-byte aligned for UBWC):
-    // - RGBA_8888_UBWC always uses 256-byte aligned VENUS_RGB_STRIDE(COLOR_FMT_RGBA8888_UBWC, w),
-    //   never raw gralloc pixel stride (which may only be 16/32-px aligned).
-    // - Linear RGBA_8888 uses gralloc pixel stride when provided, else VENUS_RGB_STRIDE.
-    const uint32_t rgbStrideBytes = isUbwcSrc
-        ? VENUS_RGB_STRIDE(COLOR_FMT_RGBA8888_UBWC, width)
-        : ((srcStridePixels >= width)
-               ? (srcStridePixels * 4u)
-               : VENUS_RGB_STRIDE(COLOR_FMT_RGBA8888, width));
+    const auto rgb = c2dLayout(width, height, isUbwcSrc ? PixFmt::RGBA_UBWC : PixFmt::HAL_RGBA_8888,
+                               srcStridePixels, srcRows);
+    if (!rgb.bytes) return false;
+    const uint32_t rgbStrideBytes = rgb.stride;
     const uint32_t stridePx = rgbStrideBytes / 4u;
 
     uint32_t dstW = width;
@@ -509,13 +544,29 @@ bool OpenC2C2d::configureRgbaToYuv(uint32_t width, uint32_t height,
     uint32_t v4l2Fmt = V4L2_PIX_FMT_NV12_UBWC;
     uint32_t c2dDstFmt = C2D_COLOR_FORMAT_420_NV12 | C2D_FORMAT_UBWC_COMPRESSED;
     switch (preferredOutput) {
-        case OutputMode::NV12_512:
+        case OutputMode::Heif:
             v4l2Fmt = V4L2_PIX_FMT_NV12_512;
             c2dDstFmt = C2D_COLOR_FORMAT_420_NV12;
             break;
-        case OutputMode::NV12_128M:
+        case OutputMode::NV12:
             v4l2Fmt = V4L2_PIX_FMT_NV12;
             c2dDstFmt = C2D_COLOR_FORMAT_420_NV12;
+            break;
+        case OutputMode::NV21:
+            v4l2Fmt = V4L2_PIX_FMT_NV21;
+            c2dDstFmt = C2D_COLOR_FORMAT_420_NV21;
+            break;
+        case OutputMode::YV12:
+            v4l2Fmt = V4L2_PIX_FMT_YVU420;
+            c2dDstFmt = C2D_COLOR_FORMAT_420_YV12;
+            break;
+        case OutputMode::TP10_UBWC:
+            v4l2Fmt = V4L2_PIX_FMT_NV12_TP10_UBWC;
+            c2dDstFmt = C2D_COLOR_FORMAT_420_TP10 | C2D_FORMAT_UBWC_COMPRESSED;
+            break;
+        case OutputMode::P010:
+            v4l2Fmt = V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_P010_VENUS;
+            c2dDstFmt = C2D_COLOR_FORMAT_420_P010;
             break;
         case OutputMode::NV12_UBWC:
         default:
@@ -527,9 +578,17 @@ bool OpenC2C2d::configureRgbaToYuv(uint32_t width, uint32_t height,
         c2dDstFmt |= C2D_FORMAT_BT601_FULLRANGE;
     }
 
-    const uint32_t dstStride = CalcDstStride(preferredOutput, dstW);
-    const uint32_t dstSize = CalcDstSize(preferredOutput, dstW, dstH);
-    const uint32_t dstYSize = CalcDstYSize(preferredOutput, dstW, dstH);
+    const auto layout = dstLayout(preferredOutput, dstW, dstH);
+    if (!layout.bytes) return false;
+    const uint32_t dstStride = layout.stride;
+    const uint32_t dstSize = layout.bytes;
+    const uint32_t dstYSize = layout.uvOffset;
+    uint32_t dstC2Stride = dstStride;
+    uint32_t dstPlane2Offset = 0;
+    if (preferredOutput == OutputMode::YV12) {
+        dstC2Stride = ((dstStride / 2u) + 15u) & ~15u;
+        dstPlane2Offset = dstYSize + dstC2Stride * layout.uvRows;
+    }
 
     // 1. Source RGBA_8888 surface definition
     mSrcRgbDef.format = C2D_COLOR_FORMAT_8888_RGBA |
@@ -542,12 +601,12 @@ bool OpenC2C2d::configureRgbaToYuv(uint32_t width, uint32_t height,
     mSrcRgbDef.height = height;
     mSrcRgbDef.buffer = reinterpret_cast<void*>(0xaaaaaaaa);
     mSrcRgbDef.phys = reinterpret_cast<void*>(0xaaaaaaaa);
-    mSrcRgbDef.stride = static_cast<int32>(stridePx * 4u);
+    mSrcRgbDef.stride = static_cast<int32>(rgbStrideBytes);
 
     static constexpr uint32_t kC2dSurfaceProtected = (1u << 5);  // Protected/secure surface flag
     const uint32_t secFlag = mSecureContext ? kC2dSurfaceProtected : 0u;
 
-    C2D_STATUS srcSt = ::c2dCreateSurface(
+    C2D_STATUS srcSt = createSurface(
         &mSrcSurface, C2D_SOURCE,
         static_cast<C2D_SURFACE_TYPE>(C2D_SURFACE_RGB_HOST |
                                       C2D_SURFACE_WITH_PHYS |
@@ -555,7 +614,7 @@ bool OpenC2C2d::configureRgbaToYuv(uint32_t width, uint32_t height,
                                       secFlag),
         &mSrcRgbDef);
 
-    // 2. Destination Venus NV12/NV12_UBWC surface definition
+    // 2. Destination Venus YUV surface definition
     mDstYuvDef.format = c2dDstFmt;
     mDstYuvDef.width = dstW;
     mDstYuvDef.height = dstH;
@@ -564,14 +623,14 @@ bool OpenC2C2d::configureRgbaToYuv(uint32_t width, uint32_t height,
     mDstYuvDef.stride0 = static_cast<int32>(dstStride);
     mDstYuvDef.plane1 = reinterpret_cast<void*>(0xaaaaaaaa);
     mDstYuvDef.phys1 = reinterpret_cast<void*>(0xaaaaaaaa);
-    mDstYuvDef.stride1 = static_cast<int32>(dstStride);
-    mDstYuvDef.plane2 = nullptr;
-    mDstYuvDef.phys2 = nullptr;
-    mDstYuvDef.stride2 = static_cast<int32>(dstStride);
+    mDstYuvDef.stride1 = static_cast<int32>(dstC2Stride);
+    mDstYuvDef.plane2 = (dstPlane2Offset > 0) ? reinterpret_cast<void*>(0xaaaaaaaa) : nullptr;
+    mDstYuvDef.phys2 = (dstPlane2Offset > 0) ? reinterpret_cast<void*>(0xaaaaaaaa) : nullptr;
+    mDstYuvDef.stride2 = static_cast<int32>(dstC2Stride);
 
     C2D_STATUS dstSt = C2D_STATUS_NOT_SUPPORTED;
     if (srcSt == C2D_STATUS_OK) {
-        dstSt = ::c2dCreateSurface(
+        dstSt = createSurface(
             &mDstSurface, C2D_TARGET,
             static_cast<C2D_SURFACE_TYPE>(C2D_SURFACE_YUV_HOST |
                                           C2D_SURFACE_WITH_PHYS |
@@ -607,25 +666,35 @@ bool OpenC2C2d::configureRgbaToYuv(uint32_t width, uint32_t height,
         mDstWidth = dstW;
         mDstHeight = dstH;
         mSrcStridePixels = stridePx;
+        mSrcBufSize = rgb.bytes;
         mFlags = effectiveFlags;
         mFullRange = fullRange;
         mOutputMode = preferredOutput;
         mV4l2OutFmt = v4l2Fmt;
         mOutputBufSize = dstSize;
         mDstYSize = dstYSize;
+        mDstPlane2Offset = dstPlane2Offset;
 
-        ALOGD("C2D GPU CSC configured: RGBA_8888(ubwc=%d stride=%u) %ux%u -> %ux%u v4l2Fmt=%s(0x%x) outSize=%u",
+        OPENC2_DEBUG("C2D GPU CSC configured: RGBA_8888(ubwc=%d stride=%u) %ux%u -> %ux%u v4l2Fmt=%s(0x%x) outSize=%u",
               isUbwcSrc ? 1 : 0, stridePx, width, height, dstW, dstH,
               V4l2Device::V4l2PixFmtName(mV4l2OutFmt), mV4l2OutFmt, mOutputBufSize);
         return true;
     }
 
-    ALOGW("Direct libC2D2 surface creation failed (srcSt=%d dstSt=%d ubwc=%d %ux%u)",
+    OPENC2_WARN("Direct libC2D2 surface creation failed (srcSt=%d dstSt=%d ubwc=%d %ux%u)",
           static_cast<int>(srcSt), static_cast<int>(dstSt), isUbwcSrc ? 1 : 0, width, height);
     clearSurfacesLocked();
 
-    // Fallback for linear non-secure RGBA_8888 only (UBWC & secure require GPU C2D hardware)
-    if (!isUbwcSrc && !mSecureContext && mRotation == C2D_TARGET_ROTATE_0) {
+    // Fallback for linear non-secure 8-bit RGBA_8888 -> linear NV12 only
+    if (!isUbwcSrc && !mSecureContext && mRotation == C2D_TARGET_ROTATE_0 && mMirror == 0 &&
+        (preferredOutput == OutputMode::NV12_UBWC || preferredOutput == OutputMode::NV12 ||
+         preferredOutput == OutputMode::Heif)) {
+        // A CPU writer cannot produce compressed output. Retain explicit
+        // linear packing when the driver requested a particular pitch.
+        const bool compressed = preferredOutput == OutputMode::NV12_UBWC;
+        const OutputMode cpuOutMode = compressed ? OutputMode::NV12 : preferredOutput;
+        const auto cpuLayout = dstLayout(cpuOutMode, width, height);
+        if (!cpuLayout.bytes) return false;
         mConfigured = true;
         mUsingGpuC2d = false;
         mYuvMode = false;
@@ -635,13 +704,14 @@ bool OpenC2C2d::configureRgbaToYuv(uint32_t width, uint32_t height,
         mDstWidth = width;
         mDstHeight = height;
         mSrcStridePixels = stridePx;
+        mSrcBufSize = rgb.bytes;
         mFlags = effectiveFlags;
         mFullRange = fullRange;
-        mOutputMode = OutputMode::NV12_128M;
-        mV4l2OutFmt = V4L2_PIX_FMT_NV12;
-        mOutputBufSize = CalcDstSize(OutputMode::NV12_128M, width, height);
-        mDstYSize = CalcDstYSize(OutputMode::NV12_128M, width, height);
-        ALOGW("Falling back to CPU BT.601 CSC: linear RGBA_8888 %ux%u -> NV12 outSize=%u",
+        mOutputMode = cpuOutMode;
+        mV4l2OutFmt = compressed ? V4L2_PIX_FMT_NV12 : v4l2Fmt;
+        mOutputBufSize = cpuLayout.bytes;
+        mDstYSize = cpuLayout.uvOffset;
+        OPENC2_WARN("Falling back to CPU BT.601 CSC: linear RGBA_8888 %ux%u -> NV12 outSize=%u",
               width, height, mOutputBufSize);
         return true;
     }
@@ -651,26 +721,40 @@ bool OpenC2C2d::configureRgbaToYuv(uint32_t width, uint32_t height,
 }
 
 bool OpenC2C2d::convert(int srcFd, uint32_t srcSize,
-                       int dstFd, void* dstVaddr, uint32_t dstSize) {
+                       int dstFd, void* dstVaddr, uint32_t dstSize, uint32_t srcOffset) {
+    return convertTimed(srcFd, srcSize, dstFd, dstVaddr, dstSize, srcOffset, nullptr);
+}
+
+bool OpenC2C2d::convertTimed(int srcFd, uint32_t srcSize, int dstFd, void* dstVaddr,
+                            uint32_t dstSize, uint32_t srcOffset, Timings* timings) {
+    if (timings) *timings = {};
+    const auto measure = [timings](uint64_t Timings::*field, auto fn, auto... args) {
+        if (!timings) return fn(args...);
+        using namespace std::chrono;
+        const auto start = steady_clock::now();
+        const auto status = fn(args...);
+        timings->*field += duration_cast<nanoseconds>(steady_clock::now() - start).count();
+        return status;
+    };
     std::lock_guard<std::mutex> lk(mLock);
-    if (!mConfigured || srcFd < 0 || dstFd < 0 || srcSize == 0 ||
+    if (!mConfigured || mYuvMode || srcFd < 0 || dstFd < 0 || !mSrcBufSize ||
+        srcOffset > srcSize || mSrcBufSize > srcSize - srcOffset ||
         dstSize < mOutputBufSize || (!mSecureContext && !dstVaddr)) {
         return false;
     }
 
-    if (!mUsingGpuC2d &&
-        (mSrcStridePixels < mWidth || uint64_t{mSrcStridePixels} * mHeight > srcSize / 4u)) {
-        return false;
-    }
+    // Map the allocation from its base. Offset the surface exactly once, on
+    // both CPU and GPU, and unmap the original address returned by C2D.
+    const uint32_t mapBytes = srcOffset + mSrcBufSize;
 
     void* uva = nullptr;
     if (!mSecureContext) {
-        uva = ::mmap(nullptr, srcSize, PROT_READ | PROT_WRITE, MAP_SHARED, srcFd, 0);
+        uva = ::mmap(nullptr, mapBytes, PROT_READ | PROT_WRITE, MAP_SHARED, srcFd, 0);
         if (uva == MAP_FAILED) {
-            uva = ::mmap(nullptr, srcSize, PROT_READ, MAP_SHARED, srcFd, 0);
+            uva = ::mmap(nullptr, mapBytes, PROT_READ, MAP_SHARED, srcFd, 0);
         }
         if (uva == MAP_FAILED) {
-            ALOGE("mmap(srcFd=%d, size=%u) failed: %s", srcFd, srcSize, std::strerror(errno));
+            OPENC2_ERROR("mmap(srcFd=%d, size=%u) failed: %s", srcFd, srcSize, std::strerror(errno));
             return false;
         }
     }
@@ -683,64 +767,121 @@ bool OpenC2C2d::convert(int srcFd, uint32_t srcSize,
         void* dstGpuAddr = nullptr;
 
         // Secure path maps GPU address without a CPU host pointer (hostptr=nullptr)
-        C2D_STATUS st = ::c2dMapAddr(srcFd, mSecureContext ? nullptr : uva, srcSize, 0,
-                                     KGSL_USER_MEM_TYPE_ION, &srcGpuAddr);
+        C2D_STATUS st = measure(&Timings::mapNs, c2d().mapAddr, srcFd, uva,
+                                mapBytes, 0, KGSL_USER_MEM_TYPE_ION, &srcGpuAddr);
         if (st == C2D_STATUS_OK && srcGpuAddr) {
-            mSrcRgbDef.buffer = mSecureContext ? nullptr : uva;
-            mSrcRgbDef.phys = srcGpuAddr;
-            st = ::c2dUpdateSurface(
+            mSrcRgbDef.buffer = uva ? static_cast<uint8_t*>(uva) + srcOffset : nullptr;
+            mSrcRgbDef.phys = static_cast<uint8_t*>(srcGpuAddr) + srcOffset;
+            st = c2d().updateSurface(
                 mSrcSurface, C2D_SOURCE,
                 static_cast<C2D_SURFACE_TYPE>(C2D_SURFACE_RGB_HOST | C2D_SURFACE_WITH_PHYS | secFlag),
                 &mSrcRgbDef);
 
             if (st == C2D_STATUS_OK) {
-                st = ::c2dMapAddr(dstFd, mSecureContext ? nullptr : dstVaddr, mOutputBufSize, 0,
-                                  KGSL_USER_MEM_TYPE_ION, &dstGpuAddr);
+                void* const dstCpuBase = mSecureContext ? nullptr : dstVaddr;
+                uint64_t dstInode = 0;
+                struct stat dstStat {};
+                if (!mSecureContext && ::fstat(dstFd, &dstStat) == 0) {
+                    dstInode = static_cast<uint64_t>(dstStat.st_ino);
+                }
+                bool cachedDst = false;
+                if (dstInode != 0) {
+                    auto it = mDstGpuMaps.find(dstInode);
+                    if (it != mDstGpuMaps.end()) {
+                        if (it->second.device == static_cast<uint64_t>(dstStat.st_dev) &&
+                            it->second.size == mOutputBufSize && it->second.vaddr == dstCpuBase &&
+                            it->second.gpuAddr) {
+                            dstGpuAddr = it->second.gpuAddr;
+                            cachedDst = true;
+                            if (timings) timings->dstCacheHit = true;
+                        } else {
+                            OPENC2_DLOG(C2d, "dst GPU map mismatch ino=%llu, remapping",
+                                        static_cast<unsigned long long>(dstInode));
+                            if (it->second.gpuAddr) {
+                                measure(&Timings::unmapNs, c2d().unMapAddr, it->second.gpuAddr);
+                            }
+                            mDstGpuMaps.erase(it);
+                        }
+                    }
+                }
+                if (!cachedDst) {
+                    st = measure(&Timings::mapNs, c2d().mapAddr, dstFd, dstCpuBase,
+                                 mOutputBufSize, 0, KGSL_USER_MEM_TYPE_ION, &dstGpuAddr);
+                    if (st == C2D_STATUS_OK && dstGpuAddr && dstInode != 0) {
+                        if (mDstGpuMaps.size() >= 16u) {
+                            OPENC2_DLOG(C2d, "dst GPU map cap reached (%zu), clearing",
+                                        mDstGpuMaps.size());
+                            clearDstGpuMapsLocked();
+                        }
+                        mDstGpuMaps.emplace(
+                            dstInode, CachedGpuMap{static_cast<uint64_t>(dstStat.st_dev),
+                                                   mOutputBufSize, dstCpuBase, dstGpuAddr});
+                        OPENC2_DLOG(C2d, "dst GPU map cached ino=%llu size=%u entries=%zu",
+                                    static_cast<unsigned long long>(dstInode), mOutputBufSize,
+                                    mDstGpuMaps.size());
+                        cachedDst = true;
+                    }
+                }
                 if (st == C2D_STATUS_OK && dstGpuAddr) {
-                    auto* dstCpu = mSecureContext ? nullptr : static_cast<uint8_t*>(dstVaddr);
+                    auto* dstCpu = static_cast<uint8_t*>(dstCpuBase);
                     auto* dstGpu = static_cast<uint8_t*>(dstGpuAddr);
                     mDstYuvDef.plane0 = dstCpu;
                     mDstYuvDef.phys0 = dstGpu;
                     mDstYuvDef.plane1 = dstCpu ? (dstCpu + mDstYSize) : nullptr;
                     mDstYuvDef.phys1 = dstGpu + mDstYSize;
-                    st = ::c2dUpdateSurface(
+                    if (mDstPlane2Offset > 0) {
+                        mDstYuvDef.plane2 = dstCpu ? (dstCpu + mDstPlane2Offset) : nullptr;
+                        mDstYuvDef.phys2 = dstGpu + mDstPlane2Offset;
+                    } else {
+                        mDstYuvDef.plane2 = nullptr;
+                        mDstYuvDef.phys2 = nullptr;
+                    }
+                    st = c2d().updateSurface(
                         mDstSurface, C2D_TARGET,
                         static_cast<C2D_SURFACE_TYPE>(C2D_SURFACE_YUV_HOST | C2D_SURFACE_WITH_PHYS | secFlag),
                         &mDstYuvDef);
 
                     if (st == C2D_STATUS_OK) {
                         mBlit.surface_id = mSrcSurface;
-                        st = ::c2dDraw(mDstSurface, mRotation, nullptr, 0, 0, &mBlit, 1);
-                        if (st == C2D_STATUS_OK) st = ::c2dFinish(mDstSurface);
+                        const auto targetCfg = static_cast<C2D_TARGET_CONFIG>(mRotation | mMirror);
+                        st = c2d().draw(mDstSurface, targetCfg, nullptr, 0, 0, &mBlit, 1);
+                        if (st == C2D_STATUS_OK) {
+                            st = measure(&Timings::finishNs, c2d().finish, mDstSurface);
+                        }
                         ok = (st == C2D_STATUS_OK);
                         if (!ok) {
-                            ALOGE("c2dDraw failed (status=%d)", static_cast<int>(st));
+                            OPENC2_ERROR("c2dDraw failed (status=%d)", static_cast<int>(st));
                         }
                     } else {
-                        ALOGE("c2dUpdateSurface(dst) failed (status=%d)", static_cast<int>(st));
+                        OPENC2_ERROR("c2dUpdateSurface(dst) failed (status=%d)", static_cast<int>(st));
                     }
-                    ::c2dUnMapAddr(dstGpuAddr);
+                    if (cachedDst && !ok) {
+                        mDstGpuMaps.erase(dstInode);
+                    }
+                    if (!cachedDst || !ok) {
+                        measure(&Timings::unmapNs, c2d().unMapAddr, dstGpuAddr);
+                    }
                 } else {
-                    ALOGE("c2dMapAddr(dstFd=%d len=%u) failed (status=%d)",
+                    OPENC2_ERROR("c2dMapAddr(dstFd=%d len=%u) failed (status=%d)",
                           dstFd, mOutputBufSize, static_cast<int>(st));
                 }
             } else {
-                ALOGE("c2dUpdateSurface(src) failed (status=%d)", static_cast<int>(st));
+                OPENC2_ERROR("c2dUpdateSurface(src) failed (status=%d)", static_cast<int>(st));
             }
-            ::c2dUnMapAddr(srcGpuAddr);
+            measure(&Timings::unmapNs, c2d().unMapAddr, srcGpuAddr);
         } else {
-            ALOGE("c2dMapAddr(srcFd=%d len=%u) failed (status=%d)",
+            OPENC2_ERROR("c2dMapAddr(srcFd=%d len=%u) failed (status=%d)",
                   srcFd, srcSize, static_cast<int>(st));
         }
-    } else {
+    } else if (uva && OpenC2Alloc::beginRead(srcFd)) {
         ConvertLinearRgbaToVenusNv12Cpu(
-            static_cast<const uint8_t*>(uva), mSrcStridePixels,
-            static_cast<uint8_t*>(dstVaddr), mWidth, mHeight, mFullRange);
-        ok = true;
+            static_cast<const uint8_t*>(uva) + srcOffset, mSrcStridePixels,
+            static_cast<uint8_t*>(dstVaddr), mWidth, mHeight, mFullRange, mOutputMode);
+        ok = OpenC2Alloc::endRead(srcFd);
     }
 
     if (uva) {
-        ::munmap(uva, srcSize);
+        ::munmap(uva, mapBytes);
     }
     return ok;
 }
@@ -763,14 +904,14 @@ bool OpenC2C2d::convertYuv(int srcFd, uint32_t srcSize,
             srcUva = ::mmap(nullptr, srcSize, PROT_READ, MAP_SHARED, srcFd, 0);
         }
         if (srcUva == MAP_FAILED) {
-            ALOGE("mmap(srcFd=%d, size=%u) failed: %s", srcFd, srcSize, std::strerror(errno));
+            OPENC2_ERROR("mmap(srcFd=%d, size=%u) failed: %s", srcFd, srcSize, std::strerror(errno));
             return false;
         }
         if (!dstUva) {
             dstUva = ::mmap(nullptr, dstSize, PROT_READ | PROT_WRITE, MAP_SHARED, dstFd, 0);
             if (dstUva == MAP_FAILED) {
                 ::munmap(srcUva, srcSize);
-                ALOGE("mmap(dstFd=%d, size=%u) failed: %s", dstFd, dstSize, std::strerror(errno));
+                OPENC2_ERROR("mmap(dstFd=%d, size=%u) failed: %s", dstFd, dstSize, std::strerror(errno));
                 return false;
             }
             unmapDst = true;
@@ -786,7 +927,7 @@ bool OpenC2C2d::convertYuv(int srcFd, uint32_t srcSize,
         void* srcGpuAddr = nullptr;
         void* dstGpuAddr = nullptr;
 
-        C2D_STATUS st = ::c2dMapAddr(srcFd, mSecureContext ? nullptr : srcUva, minSrcSize, 0,
+        C2D_STATUS st = c2d().mapAddr(srcFd, mSecureContext ? nullptr : srcUva, minSrcSize, 0,
                                      KGSL_USER_MEM_TYPE_ION, &srcGpuAddr);
         if (st == C2D_STATUS_OK && srcGpuAddr) {
             auto* srcCpu = mSecureContext ? nullptr : static_cast<uint8_t*>(srcUva);
@@ -795,10 +936,10 @@ bool OpenC2C2d::convertYuv(int srcFd, uint32_t srcSize,
             mSrcYuvDef.phys0 = srcGpu;
             mSrcYuvDef.plane1 = srcCpu ? (srcCpu + mSrcYSize) : nullptr;
             mSrcYuvDef.phys1 = srcGpu + mSrcYSize;
-            st = ::c2dUpdateSurface(mSrcSurface, C2D_SOURCE, yuvUpdateType, &mSrcYuvDef);
+            st = c2d().updateSurface(mSrcSurface, C2D_SOURCE, yuvUpdateType, &mSrcYuvDef);
 
             if (st == C2D_STATUS_OK) {
-                st = ::c2dMapAddr(dstFd, mSecureContext ? nullptr : dstUva, mOutputBufSize, 0,
+                st = c2d().mapAddr(dstFd, mSecureContext ? nullptr : dstUva, mOutputBufSize, 0,
                                   KGSL_USER_MEM_TYPE_ION, &dstGpuAddr);
                 if (st == C2D_STATUS_OK && dstGpuAddr) {
                     auto* dstCpu = mSecureContext ? nullptr : static_cast<uint8_t*>(dstUva);
@@ -807,41 +948,48 @@ bool OpenC2C2d::convertYuv(int srcFd, uint32_t srcSize,
                     mDstYuvDef.phys0 = dstGpu;
                     mDstYuvDef.plane1 = dstCpu ? (dstCpu + mDstYSize) : nullptr;
                     mDstYuvDef.phys1 = dstGpu + mDstYSize;
-                    st = ::c2dUpdateSurface(mDstSurface, C2D_TARGET, yuvUpdateType, &mDstYuvDef);
+                    st = c2d().updateSurface(mDstSurface, C2D_TARGET, yuvUpdateType, &mDstYuvDef);
 
                     if (st == C2D_STATUS_OK) {
                         mBlit.surface_id = mSrcSurface;
-                        st = ::c2dDraw(mDstSurface, C2D_TARGET_ROTATE_0, nullptr, 0, 0, &mBlit, 1);
-                        if (st == C2D_STATUS_OK) st = ::c2dFinish(mDstSurface);
+                        st = c2d().draw(mDstSurface, C2D_TARGET_ROTATE_0, nullptr, 0, 0, &mBlit, 1);
+                        if (st == C2D_STATUS_OK) st = c2d().finish(mDstSurface);
                         ok = (st == C2D_STATUS_OK);
                         if (!ok) {
-                            ALOGE("c2dDraw(YUV) failed (status=%d)", static_cast<int>(st));
+                            OPENC2_ERROR("c2dDraw(YUV) failed (status=%d)", static_cast<int>(st));
                         }
                     } else {
-                        ALOGE("c2dUpdateSurface(dst YUV) failed (status=%d)", static_cast<int>(st));
+                        OPENC2_ERROR("c2dUpdateSurface(dst YUV) failed (status=%d)", static_cast<int>(st));
                     }
-                    ::c2dUnMapAddr(dstGpuAddr);
+                    c2d().unMapAddr(dstGpuAddr);
                 } else {
-                    ALOGE("c2dMapAddr(dstFd=%d len=%u) failed (status=%d)",
+                    OPENC2_ERROR("c2dMapAddr(dstFd=%d len=%u) failed (status=%d)",
                           dstFd, mOutputBufSize, static_cast<int>(st));
                 }
             } else {
-                ALOGE("c2dUpdateSurface(src YUV) failed (status=%d)", static_cast<int>(st));
+                OPENC2_ERROR("c2dUpdateSurface(src YUV) failed (status=%d)", static_cast<int>(st));
             }
-            ::c2dUnMapAddr(srcGpuAddr);
+            c2d().unMapAddr(srcGpuAddr);
         } else {
-            ALOGE("c2dMapAddr(srcFd=%d len=%u) failed (status=%d)",
+            OPENC2_ERROR("c2dMapAddr(srcFd=%d len=%u) failed (status=%d)",
                   srcFd, minSrcSize, static_cast<int>(st));
         }
-    } else if (srcUva && dstUva) {
-        if (mInterlaced) {
-            ok = DeinterlaceVenusNv12Cpu(static_cast<const uint8_t*>(srcUva),
-                                         static_cast<uint8_t*>(dstUva),
-                                         mWidth, mHeight);
-        } else {
-            std::memcpy(dstUva, srcUva, mOutputBufSize);
-            ok = true;
+    } else if (srcUva && dstUva && OpenC2Alloc::beginRead(srcFd)) {
+        const bool dstSynced = !unmapDst || OpenC2Alloc::beginWrite(dstFd);
+        if (dstSynced) {
+            if (mInterlaced) {
+                ok = DeinterlaceVenusNv12Cpu(static_cast<const uint8_t*>(srcUva),
+                                             static_cast<uint8_t*>(dstUva),
+                                             mWidth, mHeight);
+            } else {
+                std::memcpy(dstUva, srcUva, mOutputBufSize);
+                ok = true;
+            }
+            if (unmapDst) {
+                ok = OpenC2Alloc::endWrite(dstFd) && ok;
+            }
         }
+        ok = OpenC2Alloc::endRead(srcFd) && ok;
     }
 
     if (unmapDst && dstUva) {

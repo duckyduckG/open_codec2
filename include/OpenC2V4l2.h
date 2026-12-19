@@ -9,13 +9,12 @@
 
 #pragma once
 
+// Wrap Venus device access, buffer queues, events and codec controls.
+
 #include <C2Config.h>
 #include <linux/videodev2.h>
-#ifdef VIDC_MSMNILE_HEADER
-#include <vidc_gen3meta/media/msm_vidc_utils.h>
-#else
-#include <vidc/media/msm_vidc_utils.h>
-#endif
+// Bundled kernel 5.4 VIDC UAPI.
+#include "uapi/msm_vidc_utils.h"
 
 #include <atomic>
 #include <cstddef>
@@ -25,9 +24,21 @@
 #include <thread>
 #include <vector>
 
+#include "OpenC2Debug.h"
 #include "OpenC2Registry.h"
 
 // V4L2 Venus flush commands & flags (from Qualcomm msm_vidc kernel 5.4 UAPI)
+// Split intra-refresh controls may be available at runtime with older build headers.
+#ifndef V4L2_CID_MPEG_VIDC_INTRA_REFRESH_PERIOD
+#define V4L2_CID_MPEG_VIDC_INTRA_REFRESH_PERIOD (V4L2_CID_MPEG_MSM_VIDC_BASE + 11)
+#endif
+#ifndef V4L2_CID_MPEG_VIDEO_VIDC_INTRA_REFRESH_TYPE
+#define V4L2_CID_MPEG_VIDEO_VIDC_INTRA_REFRESH_TYPE (V4L2_CID_MPEG_MSM_VIDC_BASE + 12)
+enum v4l2_mpeg_vidc_ir_type {
+    V4L2_MPEG_VIDEO_VIDC_INTRA_REFRESH_RANDOM = 0,
+    V4L2_MPEG_VIDEO_VIDC_INTRA_REFRESH_CYCLIC = 1,
+};
+#endif
 #ifndef V4L2_CMD_FLUSH
 #define V4L2_CMD_FLUSH 4
 #endif
@@ -127,6 +138,39 @@ struct DecodedExtradata {
 
     bool isInterlaced = false;
     bool dataCorrupt = false;
+
+    bool hasPanScan = false;
+    uint32_t panScanLeft = 0;
+    uint32_t panScanTop = 0;
+    uint32_t panScanWidth = 0;
+    uint32_t panScanHeight = 0;
+
+    bool hasAspectRatio = false;
+    uint32_t aspectWidth = 0;
+    uint32_t aspectHeight = 0;
+
+    bool hasLtrInfo = false;
+    uint32_t ltrIndex = 0;
+
+    bool hasMisr = false;
+    uint32_t misrDpbLuma[8] {};
+    uint32_t misrOpbLuma[8] {};
+
+    bool hasHdrHistogram = false;
+    std::vector<uint32_t> hdrHistogram;
+};
+
+struct EncoderInputExtradata {
+    bool hasRoi = false;
+    int32_t roiUpperQpOffset = 0;
+    int32_t roiLowerQpOffset = 0;
+    std::vector<uint8_t> roiQpMap;
+
+    bool hasHdr10Plus = false;
+    std::vector<uint8_t> hdr10Plus;
+
+    bool hasCvp = false;
+    std::vector<uint8_t> cvpPayload;
 };
 
 struct V4l2PollCallbacks {
@@ -148,12 +192,13 @@ public:
     V4l2Device(const V4l2Device&) = delete;
     V4l2Device& operator=(const V4l2Device&) = delete;
 
-    bool open(bool isDecoder);
+    bool open(C2Component::kind_t kind);
     void close();
     bool isOpen() const { return mFd >= 0; }
     int fd() const { return mFd; }
 
     bool setCtrl(uint32_t id, int32_t value);
+    bool setIntraRefreshPeriod(int32_t frames, bool preferCyclic);
     bool getCtrl(uint32_t id, int32_t* outValue);
     bool queryCtrl(uint32_t id, struct v4l2_queryctrl* outQc);
 
@@ -197,6 +242,8 @@ public:
     static const char* V4l2PixFmtName(uint32_t v4l2Fmt);
     static const char* HalPixFmtName(uint32_t halFmt);
     static void ParseVenusExtradata(const void* data, size_t maxBytes, DecodedExtradata* out);
+    static size_t BuildEncoderInputExtradata(const EncoderInputExtradata& in,
+                                             void* dstBuf, size_t dstCap);
 
 private:
     bool subscribeEvents();
@@ -204,8 +251,9 @@ private:
     void pollLoop();
 
     int mFd = -1;
+    bool mStopQueuesEos = false;
     int mWakeupFd = -1;
-    bool mIsDecoder = true;
+    C2Component::kind_t mKind = C2Component::KIND_OTHER;
 
     std::atomic<bool> mOutputStreaming {false};
     std::atomic<bool> mCaptureStreaming {false};

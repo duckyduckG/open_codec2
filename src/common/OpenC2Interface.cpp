@@ -7,20 +7,24 @@
  * See LICENSE for the full license text.
  */
 
+// Register codec parameters and validate configuration changes from clients.
+
 #define LOG_TAG "OpenC2Interface"
 
 #include "OpenC2Interface.h"
+#include "OpenC2DelayEstimator.h"
 
 #include <C2PlatformSupport.h>
 #include <QtiGrallocDefs.h>
-#include <log/log.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <cstring>
 
+#include "OpenC2C2d.h"
 #include "OpenC2Caps.h"
-#include "OpenC2PlatformConfig.h"
+#include "OpenC2Platform.h"
+#include "OpenC2VendorXML.h"
 
 namespace openc2 {
 
@@ -108,6 +112,40 @@ struct Setter {
 
 using android::C2AndroidMemoryUsage;
 
+static C2R IntraRefreshTypeSetter(bool, const C2P<C2QtiEncIntraRefreshTypeTuning>& oldMe,
+                                    C2P<C2QtiEncIntraRefreshTypeTuning>& me) {
+    if (!me.F(me.v.value).supportsAtAll(me.v.value)) {
+        const int32_t rejected = me.v.value;
+        me.set().value = oldMe.v.value;
+        return C2R(me.F(me.v.value).validatePossible(rejected));
+    }
+    return C2R::Ok();
+}
+
+static C2R IntraRefreshSetter(bool, C2P<C2StreamIntraRefreshTuning::output>& me) {
+    // MediaFormat supplies only the period. Zero disables refresh.
+    const float period = me.v.period;
+    if (period > 0 && period < static_cast<float>(INT32_MAX)) {
+        me.set().mode = C2Config::INTRA_REFRESH_ARBITRARY;
+        me.set().period = std::ceil(period);
+    } else {
+        me.set().mode = C2Config::INTRA_REFRESH_DISABLED;
+        me.set().period = 0;
+    }
+    return C2R::Ok();
+}
+
+static C2R TemporalLayeringSetter(bool, C2P<C2StreamTemporalLayeringTuning::output>& me) {
+    if (!me.F(me.v.m.layerCount).supportsAtAll(me.v.m.layerCount)) {
+        me.set().m.layerCount = 0;
+    }
+    if (me.v.m.bLayerCount >= me.v.m.layerCount ||
+        !me.F(me.v.m.bLayerCount).supportsAtAll(me.v.m.bLayerCount)) {
+        me.set().m.bLayerCount = 0;
+    }
+    return C2R::Ok();
+}
+
 static C2R SizeSetter(bool mayBlock __unused,
                       const C2P<C2StreamPictureSizeInfo::output>& oldMe,
                       C2P<C2StreamPictureSizeInfo::output>& me) {
@@ -152,12 +190,32 @@ static C2R EncCropSetter(bool mayBlock __unused,
     return C2R::Ok();
 }
 
+static void UpdateMaxPictureSize(C2StreamMaxPictureSizeTuning::output& limit,
+                                 const C2StreamPictureSizeInfo::output& size, bool heic) {
+    limit.width = heic ? size.width : std::max(limit.width, size.width);
+    limit.height = heic ? size.height : std::max(limit.height, size.height);
+}
+
+template <bool Heic>
 static C2R MaxPictureSizeSetter(bool mayBlock __unused,
+                                const C2P<C2StreamMaxPictureSizeTuning::output>& oldMe,
                                 C2P<C2StreamMaxPictureSizeTuning::output>& me,
                                 const C2P<C2StreamPictureSizeInfo::output>& size) {
-    me.set().width = std::max(me.v.width, size.v.width);
-    me.set().height = std::max(me.v.height, size.v.height);
-    return C2R::Ok();
+    C2R res = C2R::Ok();
+    // A picture-size change also invokes this setter with the previous limits.
+    // Let those grow automatically, but reject invalid changes to either field.
+    if (!Heic && me.v.width != oldMe.v.width &&
+        (me.v.width < size.v.width || !me.F(me.v.width).supportsAtAll(me.v.width))) {
+        res = res.plus(C2SettingResultBuilder::BadValue(me.F(me.v.width)));
+        me.set().width = oldMe.v.width;
+    }
+    if (!Heic && me.v.height != oldMe.v.height &&
+        (me.v.height < size.v.height || !me.F(me.v.height).supportsAtAll(me.v.height))) {
+        res = res.plus(C2SettingResultBuilder::BadValue(me.F(me.v.height)));
+        me.set().height = oldMe.v.height;
+    }
+    UpdateMaxPictureSize(me.set(), size.v, Heic);
+    return res;
 }
 
 template <CodecType Type, bool IsSecure>
@@ -167,7 +225,7 @@ static C2R MaxInputSizeSetter(bool mayBlock __unused,
                               const C2P<C2StreamMaxPictureSizeTuning::output>& maxSize) {
     const uint32_t calc = ComputeMaxInputBufferSize(
         Type, size.v.width, size.v.height, maxSize.v.width, maxSize.v.height,
-        IsSecure, OpenC2PlatformConfig::Get().disableHdr());
+        IsSecure, OpenC2VendorXML::Get().disableHdr(C2Component::KIND_DECODER));
     me.set().value = calc;
     return C2R::Ok();
 }
@@ -237,17 +295,22 @@ static C2R DecProfileLevelSetter(bool mayBlock __unused,
 static C2R EncProfileLevelSetter(bool mayBlock __unused,
                                  const C2P<C2StreamProfileLevelInfo::output>& oldMe,
                                  C2P<C2StreamProfileLevelInfo::output>& me) {
-    if (me.v.profile != C2Config::PROFILE_UNUSED &&
-        !me.F(me.v.profile).supportsAtAll(me.v.profile)) {
-        const C2Config::profile_t rejected = me.v.profile;
+    C2R result = C2R::Ok();
+    if (me.v.profile == C2Config::PROFILE_UNUSED) {
         me.set().profile = oldMe.v.profile;
-        return C2R(me.F(me.v.profile).validatePossible(rejected));
+    } else if (!me.F(me.v.profile).supportsAtAll(me.v.profile)) {
+        result = result.plus(C2SettingResultBuilder::BadValue(me.F(me.v.profile)));
+        me.set().profile = oldMe.v.profile;
     }
-    return C2R::Ok();
+    if (me.v.level != C2Config::LEVEL_UNUSED && !me.F(me.v.level).supportsAtAll(me.v.level)) {
+        result = result.plus(C2SettingResultBuilder::BadValue(me.F(me.v.level)));
+        me.set().level = oldMe.v.level;
+    }
+    return result;
 }
 
 static bool ShouldAdvertise8BitInputUbwc() {
-    const auto& cfg = OpenC2PlatformConfig::Get();
+    const auto& cfg = OpenC2VendorXML::Get();
     return cfg.encInputUbwcUsage() && ((cfg.encLinearColorFormat() & 0x1) == 0);
 }
 
@@ -264,7 +327,7 @@ static C2R EncInputUsageSetter(bool /* mayBlock */,
                    static_cast<uint64_t>(GRALLOC_USAGE_PRIVATE_10BIT));
         usage |= static_cast<uint64_t>(GRALLOC_USAGE_PRIVATE_HEIF);
     } else {
-        const int32_t linearMask = OpenC2PlatformConfig::Get().encLinearColorFormat();
+        const int32_t linearMask = OpenC2VendorXML::Get().encLinearColorFormat();
         const uint32_t p = static_cast<uint32_t>(prof.v.profile);
         const bool is10Bit = IsHevc &&
                              (p == C2Config::PROFILE_HEVC_MAIN_10 ||
@@ -302,93 +365,6 @@ static uint64_t ComputeInitialEncInputUsage(CodecType codecType, bool isSecure) 
     return usage;
 }
 
-static std::vector<uint32_t> ProfilesForCodec(CodecType type, bool isDecoder) {
-    switch (type) {
-        case CodecType::AVC:
-            return {
-                C2Config::PROFILE_AVC_BASELINE,
-                C2Config::PROFILE_AVC_CONSTRAINED_BASELINE,
-                C2Config::PROFILE_AVC_MAIN,
-                C2Config::PROFILE_AVC_HIGH,
-                C2Config::PROFILE_AVC_CONSTRAINED_HIGH,
-            };
-        case CodecType::HEVC:
-        case CodecType::HEIC:
-            if (isDecoder) {
-                return {
-                    C2Config::PROFILE_HEVC_MAIN,
-                    C2Config::PROFILE_HEVC_MAIN_STILL,
-                    C2Config::PROFILE_HEVC_MAIN_10,
-                };
-            }
-            // Fallback when /dev/video33 caps probe is unavailable (e.g. host tests).
-            return {
-                C2Config::PROFILE_HEVC_MAIN,
-                C2Config::PROFILE_HEVC_MAIN_STILL,
-            };
-        case CodecType::VP8:
-            return {
-                C2Config::PROFILE_VP8_0,
-                C2Config::PROFILE_VP8_1,
-                C2Config::PROFILE_VP8_2,
-                C2Config::PROFILE_VP8_3,
-            };
-        case CodecType::VP9:
-            return {
-                C2Config::PROFILE_VP9_0,
-                C2Config::PROFILE_VP9_1,
-                C2Config::PROFILE_VP9_2,
-            };
-        case CodecType::MPEG2:
-            return {
-                C2Config::PROFILE_MP2V_SIMPLE,
-                C2Config::PROFILE_MP2V_MAIN,
-            };
-    }
-    return {C2Config::PROFILE_UNUSED};
-}
-
-static std::vector<uint32_t> LevelsForCodec(CodecType type) {
-    switch (type) {
-        case CodecType::AVC:
-            return {
-                C2Config::LEVEL_AVC_1, C2Config::LEVEL_AVC_1B, C2Config::LEVEL_AVC_1_1,
-                C2Config::LEVEL_AVC_1_2, C2Config::LEVEL_AVC_1_3, C2Config::LEVEL_AVC_2,
-                C2Config::LEVEL_AVC_2_1, C2Config::LEVEL_AVC_2_2, C2Config::LEVEL_AVC_3,
-                C2Config::LEVEL_AVC_3_1, C2Config::LEVEL_AVC_3_2, C2Config::LEVEL_AVC_4,
-                C2Config::LEVEL_AVC_4_1, C2Config::LEVEL_AVC_4_2, C2Config::LEVEL_AVC_5,
-                C2Config::LEVEL_AVC_5_1, C2Config::LEVEL_AVC_5_2, C2Config::LEVEL_AVC_6,
-            };
-        case CodecType::HEVC:
-        case CodecType::HEIC:
-            return {
-                C2Config::LEVEL_HEVC_MAIN_1, C2Config::LEVEL_HEVC_MAIN_2,
-                C2Config::LEVEL_HEVC_MAIN_2_1, C2Config::LEVEL_HEVC_MAIN_3,
-                C2Config::LEVEL_HEVC_MAIN_3_1, C2Config::LEVEL_HEVC_MAIN_4,
-                C2Config::LEVEL_HEVC_HIGH_4, C2Config::LEVEL_HEVC_MAIN_4_1,
-                C2Config::LEVEL_HEVC_HIGH_4_1, C2Config::LEVEL_HEVC_MAIN_5,
-                C2Config::LEVEL_HEVC_HIGH_5, C2Config::LEVEL_HEVC_MAIN_5_1,
-                C2Config::LEVEL_HEVC_HIGH_5_1, C2Config::LEVEL_HEVC_MAIN_5_2,
-                C2Config::LEVEL_HEVC_HIGH_5_2, C2Config::LEVEL_HEVC_MAIN_6,
-            };
-        case CodecType::VP8:
-            return {C2Config::LEVEL_UNUSED};
-        case CodecType::VP9:
-            return {
-                C2Config::LEVEL_VP9_1, C2Config::LEVEL_VP9_1_1, C2Config::LEVEL_VP9_2,
-                C2Config::LEVEL_VP9_2_1, C2Config::LEVEL_VP9_3, C2Config::LEVEL_VP9_3_1,
-                C2Config::LEVEL_VP9_4, C2Config::LEVEL_VP9_4_1, C2Config::LEVEL_VP9_5,
-                C2Config::LEVEL_VP9_5_1, C2Config::LEVEL_VP9_5_2, C2Config::LEVEL_VP9_6,
-            };
-        case CodecType::MPEG2:
-            return {
-                C2Config::LEVEL_MP2V_LOW, C2Config::LEVEL_MP2V_MAIN,
-                C2Config::LEVEL_MP2V_HIGH_1440, C2Config::LEVEL_MP2V_HIGH,
-            };
-    }
-    return {C2Config::LEVEL_UNUSED};
-}
-
 }  // namespace
 
 OpenC2Interface::OpenC2Interface(const CodecDescriptor& desc,
@@ -398,7 +374,7 @@ OpenC2Interface::OpenC2Interface(const CodecDescriptor& desc,
     initCommonParams();
     if (mDesc.kind == C2Component::KIND_DECODER) {
         initDecoderParams();
-    } else {
+    } else if (mDesc.kind == C2Component::KIND_ENCODER) {
         initEncoderParams();
     }
 }
@@ -423,30 +399,39 @@ void OpenC2Interface::initCommonParams() {
                 C2Config::API_DEPENDENCY)))
             .build());
 
-    bool isDec = (mDesc.kind == C2Component::KIND_DECODER);
+    const bool isDecoder = mDesc.kind == C2Component::KIND_DECODER;
+    const bool isEncoder = mDesc.kind == C2Component::KIND_ENCODER;
+    if (!isDecoder && !isEncoder) return;
+
+    auto needed = C2ResourcesNeededTuning::AllocShared(1);
+    needed->m.values[0] = C2SystemResourceStruct(kVidcSessionResource, CONST, 1);
+    addParameter(
+        DefineParam(mResourcesNeeded, C2_PARAMKEY_RESOURCES_NEEDED)
+            .withConstValue(needed)
+            .build());
 
     addParameter(
         DefineParam(mInputFormat, C2_PARAMKEY_INPUT_STREAM_BUFFER_TYPE)
             .withConstValue(new C2StreamBufferTypeSetting::input(
-                0u, isDec ? C2BufferData::LINEAR : C2BufferData::GRAPHIC))
+                0u, isDecoder ? C2BufferData::LINEAR : C2BufferData::GRAPHIC))
             .build());
 
     addParameter(
         DefineParam(mOutputFormat, C2_PARAMKEY_OUTPUT_STREAM_BUFFER_TYPE)
             .withConstValue(new C2StreamBufferTypeSetting::output(
-                0u, isDec ? C2BufferData::GRAPHIC : C2BufferData::LINEAR))
+                0u, isEncoder ? C2BufferData::LINEAR : C2BufferData::GRAPHIC))
             .build());
 
     addParameter(
         DefineParam(mInputMediaType, C2_PARAMKEY_INPUT_MEDIA_TYPE)
             .withConstValue(AllocSharedString<C2PortMediaTypeSetting::input>(
-                isDec ? mDesc.mediaType.c_str() : "video/raw"))
+                isDecoder ? mDesc.mediaType.c_str() : "video/raw"))
             .build());
 
     addParameter(
         DefineParam(mOutputMediaType, C2_PARAMKEY_OUTPUT_MEDIA_TYPE)
             .withConstValue(AllocSharedString<C2PortMediaTypeSetting::output>(
-                isDec ? "video/raw" : mDesc.mediaType.c_str()))
+                isEncoder ? mDesc.mediaType.c_str() : "video/raw"))
             .build());
 
     addParameter(
@@ -526,10 +511,7 @@ void OpenC2Interface::initDecoderParams() {
             .withConstValue(new C2PortActualDelayTuning::input(0u))
             .build());
 
-    // Default decoder output delay: 12 non-secure / 11 secure / 4 low-latency,
-    // dynamically updated from V4L2_CID_MIN_BUFFERS_FOR_CAPTURE on start & port reconfig.
-    const uint32_t initOutDelay =
-        mDesc.isLowLatency ? 4u : (mDesc.isSecure ? 11u : 12u);
+    const uint32_t initOutDelay = InitialDecoderDelay(mDesc.isSecure, mDesc.isLowLatency);
     addParameter(
         DefineParam(mActualOutputDelay, C2_PARAMKEY_OUTPUT_DELAY)
             .withDefault(new C2PortActualDelayTuning::output(initOutDelay))
@@ -603,14 +585,16 @@ void OpenC2Interface::initDecoderParams() {
             .withSetter(SizeSetter)
             .build());
 
+    const bool heic = mDesc.codecType == CodecType::HEIC;
     addParameter(
         DefineParam(mMaxSize, C2_PARAMKEY_MAX_PICTURE_SIZE)
-            .withDefault(new C2StreamMaxPictureSizeTuning::output(0u, 1920, 1080))
+            .withDefault(new C2StreamMaxPictureSizeTuning::output(
+                    0u, heic ? mDecSize->width : 1920u, heic ? mDecSize->height : 1080u))
             .withFields({
                 C2F(mMaxSize, width).inRange(mDesc.minWidth, mDesc.maxWidth, 2),
                 C2F(mMaxSize, height).inRange(mDesc.minHeight, mDesc.maxHeight, 2),
             })
-            .withSetter(MaxPictureSizeSetter, mDecSize)
+            .withSetter(heic ? MaxPictureSizeSetter<true> : MaxPictureSizeSetter<false>, mDecSize)
             .build());
 
     addParameter(
@@ -626,8 +610,9 @@ void OpenC2Interface::initDecoderParams() {
             .build());
 
     const uint32_t initMaxInBytes = ComputeMaxInputBufferSize(
-        mDesc.codecType, 320u, 240u, 1920u, 1080u, mDesc.isSecure,
-        OpenC2PlatformConfig::Get().disableHdr());
+        mDesc.codecType, mDecSize->width, mDecSize->height,
+        mMaxSize->width, mMaxSize->height, mDesc.isSecure,
+        OpenC2VendorXML::Get().disableHdr(C2Component::KIND_DECODER));
     addParameter(
         DefineParam(mInputMaxBufSize, C2_PARAMKEY_INPUT_MAX_BUFFER_SIZE)
             .withDefault(new C2StreamMaxBufferSizeInfo::input(0u, initMaxInBytes))
@@ -653,25 +638,18 @@ void OpenC2Interface::initDecoderParams() {
     addParameter(
         DefineParam(mDecFrameRate, C2_PARAMKEY_FRAME_RATE)
             .withDefault(new C2StreamFrameRateInfo::output(0u, 30.0f))
-            .withFields({C2F(mDecFrameRate, value).greaterThan(0.0f)})
+            .withFields({C2F(mDecFrameRate, value).inRange(1.0f, static_cast<float>(mDesc.maxFrameRate))})
             .withSetter(Setter<decltype(*mDecFrameRate)>::NonStrictValueWithNoDeps)
             .build());
 
-    const HardwareCaps hwCaps = ProbeHardwareCaps(/*isDecoder=*/true, mDesc.codecType, mDesc.isSecure);
-    auto profiles = !hwCaps.supportedProfiles.empty()
-                        ? hwCaps.supportedProfiles
-                        : ProfilesForCodec(mDesc.codecType, /*isDecoder=*/true);
-    auto levels = !hwCaps.supportedLevels.empty()
-                      ? hwCaps.supportedLevels
-                      : LevelsForCodec(mDesc.codecType);
+    const HardwareCaps hwCaps = ProbeHardwareCaps(mDesc.kind, mDesc.codecType, mDesc.isSecure);
     addParameter(
         DefineParam(mDecProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
             .withDefault(new C2StreamProfileLevelInfo::input(
-                0u, static_cast<C2Config::profile_t>(profiles[0]),
-                static_cast<C2Config::level_t>(levels.back())))
+                0u, static_cast<C2Config::profile_t>(hwCaps.defaultProfile), C2Config::LEVEL_UNUSED))
             .withFields({
-                C2F(mDecProfileLevel, profile).oneOf(profiles),
-                C2F(mDecProfileLevel, level).oneOf(levels),
+                C2F(mDecProfileLevel, profile).oneOf(hwCaps.supportedProfiles),
+                C2F(mDecProfileLevel, level).oneOf(hwCaps.supportedLevels),
             })
             .withSetter(DecProfileLevelSetter)
             .build());
@@ -769,7 +747,7 @@ void OpenC2Interface::initDecoderParams() {
             .withSetter(Setter<decltype(*mDecFramePackS3d)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mDecPanScan, "qti-ext-dec-pan-scan")
+        DefineParam(mDecPanScan, "qti-ext-dec-panscan")
             .withDefault(new C2QtiDecPanScanInfo(0))
             .withFields({C2F(mDecPanScan, value).any()})
             .withSetter(Setter<decltype(*mDecPanScan)>::NonStrictValueWithNoDeps)
@@ -781,7 +759,7 @@ void OpenC2Interface::initDecoderParams() {
             .withSetter(Setter<decltype(*mDecConcealedMb)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mDecRecoverySei, "qti-ext-dec-recovery-sei")
+        DefineParam(mDecRecoverySei, "qti-ext-dec-info-sei_recovery")
             .withDefault(new C2QtiDecRecoverySeiInfo(0))
             .withFields({C2F(mDecRecoverySei, value).any()})
             .withSetter(Setter<decltype(*mDecRecoverySei)>::NonStrictValueWithNoDeps)
@@ -793,13 +771,13 @@ void OpenC2Interface::initDecoderParams() {
             .withSetter(Setter<decltype(*mDecDts)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mDecInterlace, "qti-ext-dec-interlace")
+        DefineParam(mDecInterlace, "qti-ext-dec-info-interlace")
             .withDefault(new C2QtiDecInterlaceInfo(0))
             .withFields({C2F(mDecInterlace, value).any()})
             .withSetter(Setter<decltype(*mDecInterlace)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mDecScalar, "qti-ext-dec-scalar")
+        DefineParam(mDecScalar, "qti-ext-down-scalar")
             .withDefault(new C2QtiDecScalarTuning(0))
             .withFields({C2F(mDecScalar, value).inRange(0, 1)})
             .withSetter(Setter<decltype(*mDecScalar)>::NonStrictValueWithNoDeps)
@@ -819,7 +797,7 @@ void OpenC2Interface::initDecoderParams() {
             .withSetter(Setter<decltype(*mDecDeinterlace)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mDecRenderFrameRate, "qti-ext-dec-render-frame-rate")
+        DefineParam(mDecRenderFrameRate, "qti-ext-dec-output-render-frame-rate")
             .withDefault(new C2QtiDecRenderFrameRateTuning(0.0f))
             .withFields({C2F(mDecRenderFrameRate, value).inRange(0.0f, 960.0f)})
             .withSetter(Setter<decltype(*mDecRenderFrameRate)>::NonStrictValueWithNoDeps)
@@ -895,9 +873,9 @@ void OpenC2Interface::initEncoderParams() {
             .withSetter(Setter<C2PortBlockPoolsTuning::output>::NonStrictValuesWithNoDeps)
             .build());
 
-    const HardwareCaps hwCaps = ProbeHardwareCaps(/*isDecoder=*/false, mDesc.codecType);
-    const uint32_t maxBitrate = hwCaps.probed ? std::max(mDesc.maxBitrate, hwCaps.maxBitrate)
-                                              : mDesc.maxBitrate;
+    const HardwareCaps hwCaps = ProbeHardwareCaps(mDesc.kind, mDesc.codecType, mDesc.isSecure);
+    mDesc.maxBitrate = std::min(mDesc.maxBitrate, hwCaps.maxBitrate);
+    const uint32_t maxBitrate = mDesc.maxBitrate;
     const int32_t minQpBound = hwCaps.minQp;
     const int32_t maxQpBound = hwCaps.maxQp;
     const uint32_t maxHierLayers = std::max<uint32_t>(1u, hwCaps.maxHierPLayers);
@@ -921,7 +899,8 @@ void OpenC2Interface::initEncoderParams() {
             .build());
 
     std::vector<uint32_t> encPixFmts = {
-        0x1u /* HAL_PIXEL_FORMAT_RGBA_8888 */,
+        PixFmt::HAL_RGBA_8888,
+        PixFmt::HAL_YV12,
         PixFmt::HAL_YCRCB_420_SP /* 0x11 */,
         PixFmt::HAL_YCBCR_420_888,
         PixFmt::HAL_IMPL_DEFINED,
@@ -930,7 +909,7 @@ void OpenC2Interface::initEncoderParams() {
     };
     const bool encSupports10Bit =
         (mDesc.codecType == CodecType::HEVC || mDesc.codecType == CodecType::HEIC) &&
-        !OpenC2PlatformConfig::Get().encDisable10BitHevc();
+        !OpenC2VendorXML::Get().encDisable10BitHevc();
     if (encSupports10Bit) {
         encPixFmts.push_back(PixFmt::VENUS_TP10_UBWC);
         encPixFmts.push_back(PixFmt::VENUS_P010);
@@ -945,7 +924,7 @@ void OpenC2Interface::initEncoderParams() {
     addParameter(
         DefineParam(mEncFrameRate, C2_PARAMKEY_FRAME_RATE)
             .withDefault(new C2StreamFrameRateInfo::input(0u, 30.0f))
-            .withFields({C2F(mEncFrameRate, value).greaterThan(0.0f)})
+            .withFields({C2F(mEncFrameRate, value).inRange(1.0f, static_cast<float>(mDesc.maxFrameRate))})
             .withSetter(Setter<decltype(*mEncFrameRate)>::NonStrictValueWithNoDeps)
             .build());
 
@@ -993,7 +972,15 @@ void OpenC2Interface::initEncoderParams() {
                 }),
                 C2F(mIntraRefresh, period).any(),
             })
-            .withSetter(Setter<decltype(*mIntraRefresh)>::NonStrictValueWithNoDeps)
+            .withSetter(IntraRefreshSetter)
+            .build());
+
+    // Random (0) or cyclic (1). Only a positive standard period enables refresh.
+    addParameter(
+        DefineParam(mEncIntraRefreshType, "qti-ext-enc-intra-refresh-type")
+            .withDefault(new C2QtiEncIntraRefreshTypeTuning(1))
+            .withFields({C2F(mEncIntraRefreshType, value).oneOf({0, 1})})
+            .withSetter(IntraRefreshTypeSetter)
             .build());
 
     addParameter(
@@ -1003,30 +990,23 @@ void OpenC2Interface::initEncoderParams() {
             .withSetter(Setter<decltype(*mQuality)>::NonStrictValueWithNoDeps)
             .build());
 
-    const HardwareCaps encHwCaps = ProbeHardwareCaps(/*isDecoder=*/false, mDesc.codecType, mDesc.isSecure);
-    auto profiles = !encHwCaps.supportedProfiles.empty()
-                        ? encHwCaps.supportedProfiles
-                        : ProfilesForCodec(mDesc.codecType, /*isDecoder=*/false);
-    auto levels = !encHwCaps.supportedLevels.empty()
-                      ? encHwCaps.supportedLevels
-                      : LevelsForCodec(mDesc.codecType);
+    const HardwareCaps encHwCaps = ProbeHardwareCaps(mDesc.kind, mDesc.codecType, mDesc.isSecure);
     addParameter(
         DefineParam(mEncProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
             .withDefault(new C2StreamProfileLevelInfo::output(
-                0u, static_cast<C2Config::profile_t>(profiles[0]),
-                static_cast<C2Config::level_t>(levels.back())))
+                0u, static_cast<C2Config::profile_t>(encHwCaps.defaultProfile), C2Config::LEVEL_UNUSED))
             .withFields({
-                C2F(mEncProfileLevel, profile).oneOf(profiles),
-                C2F(mEncProfileLevel, level).oneOf(levels),
+                C2F(mEncProfileLevel, profile).oneOf(encHwCaps.supportedProfiles),
+                C2F(mEncProfileLevel, level).oneOf(encHwCaps.supportedLevels),
             })
             .withSetter(EncProfileLevelSetter)
             .build());
 
     const uint64_t encInUsage = ComputeInitialEncInputUsage(mDesc.codecType, mDesc.isSecure);
-    ALOGD("[%s] Encoder input usage=0x%llx (ubwcUsage=%d linearMask=0x%x)",
+    OPENC2_DEBUG("[%s] Encoder input usage=0x%llx (ubwcUsage=%d linearMask=0x%x)",
           mDesc.c2Name.c_str(), static_cast<unsigned long long>(encInUsage),
           ShouldAdvertise8BitInputUbwc() ? 1 : 0,
-          OpenC2PlatformConfig::Get().encLinearColorFormat());
+          OpenC2VendorXML::Get().encLinearColorFormat());
     auto* encUsageSetter =
         (mDesc.codecType == CodecType::HEIC)
             ? (mDesc.isSecure ? EncInputUsageSetter<false, true, true>
@@ -1053,7 +1033,8 @@ void OpenC2Interface::initEncoderParams() {
     addParameter(
         DefineParam(mRotation, C2_PARAMKEY_ROTATION)
             .withDefault(new C2StreamRotationInfo::input(0u, 0))
-            .withFields({C2F(mRotation, value).oneOf({0, 90, 180, 270})})
+            .withFields({C2F(mRotation, value).oneOf(
+                    {0, OpenC2C2d::kRotate90, OpenC2C2d::kRotate180, OpenC2C2d::kRotate270})})
             .withSetter(Setter<decltype(*mRotation)>::NonStrictValueWithNoDeps)
             .build());
 
@@ -1084,10 +1065,10 @@ void OpenC2Interface::initEncoderParams() {
             .withDefault(mLayering)
             .withFields({
                 C2F(mLayering, m.layerCount).inRange(0u, maxHierLayers),
-                C2F(mLayering, m.bLayerCount).inRange(0u, 2u),
+                C2F(mLayering, m.bLayerCount).inRange(0u, hwCaps.maxHierBLayers),
                 C2F(mLayering, m.bitrateRatios).inRange(0.0f, 1.0f),
             })
-            .withSetter(Setter<C2StreamTemporalLayeringTuning::output>::NonStrictValuesWithNoDeps)
+            .withSetter(TemporalLayeringSetter)
             .build());
 
     mQp = C2StreamPictureQuantizationTuning::output::AllocShared(0u, 0u);
@@ -1158,18 +1139,22 @@ void OpenC2Interface::initEncoderParams() {
     addParameter(
         DefineParam(mEncSliceSpacing, "qti-ext-enc-slice")
             .withDefault(new C2QtiEncSliceSpacingTuning(0))
-            .withFields({C2F(mEncSliceSpacing, spacing).inRange(0, 65535)})
+            .withFields({C2F(mEncSliceSpacing, spacing).inRange(0, static_cast<int32_t>(hwCaps.maxSliceMB))})
             .withSetter(Setter<decltype(*mEncSliceSpacing)>::NonStrictValueWithNoDeps)
             .build());
 
     addParameter(
         DefineParam(mEncErrorCorrection, "qti-ext-enc-error-correction")
             .withDefault(new C2QtiEncErrorCorrectionTuning(0))
-            .withFields({C2F(mEncErrorCorrection, resyncMarkerSpacingBits).inRange(0, 1048576)})
+            .withFields({C2F(mEncErrorCorrection, resyncMarkerSpacingBits).inRange(
+                    0, static_cast<int32_t>(std::min(hwCaps.maxSliceBytes, uint32_t{INT32_MAX / 8}) * 8))})
             .withSetter(Setter<decltype(*mEncErrorCorrection)>::NonStrictValueWithNoDeps)
             .build());
 
     const int32_t maxLtr = static_cast<int32_t>(hwCaps.maxLtrCount);
+    const bool vp8Ltr = mDesc.codecType == CodecType::VP8;
+    const int32_t maxMark = vp8Ltr ? (maxLtr > 0 ? maxLtr - 1 : -1) : maxLtr;
+    const int32_t maxUse = vp8Ltr ? (maxLtr > 0 ? (1 << maxLtr) - 1 : -1) : maxLtr;
     addParameter(
         DefineParam(mEncCapsLtr, "qti-ext-enc-caps-ltr")
             .withConstValue(new C2QtiEncCapsLtrInfo(maxLtr))
@@ -1213,9 +1198,16 @@ void OpenC2Interface::initEncoderParams() {
     }
 
     addParameter(
+        DefineParam(mLogStatsDelay, "vendor.qc2.log.stats.delay")
+            .withDefault(new C2QtiLogStatsDelayTuning(0))
+            .withFields({C2F(mLogStatsDelay, value).inRange(0, 60000)})
+            .withSetter(Setter<decltype(*mLogStatsDelay)>::NonStrictValueWithNoDeps)
+            .build());
+
+    addParameter(
         DefineParam(mEncBitrateModeExt, "qti-ext-enc-bitrate-mode")
             .withDefault(new C2QtiEncBitrateModeExtTuning(0))
-            .withFields({C2F(mEncBitrateModeExt, value).inRange(0, 6)})
+            .withFields({C2F(mEncBitrateModeExt, value).any()})
             .withSetter(Setter<decltype(*mEncBitrateModeExt)>::NonStrictValueWithNoDeps)
             .build());
 
@@ -1230,9 +1222,9 @@ void OpenC2Interface::initEncoderParams() {
         DefineParam(mEncInitQp, "qti-ext-enc-initial-qp")
             .withDefault(new C2QtiEncInitQpTuning(0, 0, 0, 0, 0, 0))
             .withFields({
-                C2F(mEncInitQp, qpI).inRange(0, 51),
-                C2F(mEncInitQp, qpP).inRange(0, 51),
-                C2F(mEncInitQp, qpB).inRange(0, 51),
+                C2F(mEncInitQp, qpI).inRange(minQpBound, maxQpBound),
+                C2F(mEncInitQp, qpP).inRange(minQpBound, maxQpBound),
+                C2F(mEncInitQp, qpB).inRange(minQpBound, maxQpBound),
                 C2F(mEncInitQp, qpIEnable).inRange(0, 1),
                 C2F(mEncInitQp, qpPEnable).inRange(0, 1),
                 C2F(mEncInitQp, qpBEnable).inRange(0, 1),
@@ -1253,30 +1245,30 @@ void OpenC2Interface::initEncoderParams() {
     addParameter(
         DefineParam(mEncCapsTemporalLayers, "qti-ext-enc-caps-temporal-layers")
             .withConstValue(new C2QtiEncCapsTemporalLayersInfo(
-                static_cast<int32_t>(hwCaps.maxHierPLayers), 0))
+                static_cast<int32_t>(hwCaps.maxHierPLayers), static_cast<int32_t>(hwCaps.maxHierBLayers)))
             .build());
 
     // Lahaina / Kona extended encoder vendor parameters
     addParameter(
-        DefineParam(mEncMirror, "qti-ext-enc-mirror")
+        DefineParam(mEncMirror, "qti-ext-enc-preprocess-mirror")
             .withDefault(new C2QtiEncMirrorTuning(0))
             .withFields({C2F(mEncMirror, value).inRange(0, 3)})
             .withSetter(Setter<decltype(*mEncMirror)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mEncCvpMetadata, "qti-ext-enc-cvp-metadata")
+        DefineParam(mEncCvpMetadata, "qti-ext-enc-info-metadata-cvp")
             .withDefault(new C2QtiEncCvpMetadataTuning(0))
             .withFields({C2F(mEncCvpMetadata, value).any()})
             .withSetter(Setter<decltype(*mEncCvpMetadata)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mEncCvpSkipRatio, "qti-ext-enc-cvp-skip-ratio")
+        DefineParam(mEncCvpSkipRatio, "qti-ext-enc-cvp-skipratio")
             .withDefault(new C2QtiEncCvpSkipRatioTuning(0))
             .withFields({C2F(mEncCvpSkipRatio, value).inRange(0, 100)})
             .withSetter(Setter<decltype(*mEncCvpSkipRatio)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mEncUbwcStats, "qti-ext-enc-ubwc-stats")
+        DefineParam(mEncUbwcStats, "qti-ext-enc-info-ubwc_stats")
             .withDefault(new C2QtiEncUbwcStatsInfo(0))
             .withFields({C2F(mEncUbwcStats, value).any()})
             .withSetter(Setter<decltype(*mEncUbwcStats)>::NonStrictValueWithNoDeps)
@@ -1300,25 +1292,25 @@ void OpenC2Interface::initEncoderParams() {
             .withSetter(Setter<decltype(*mEncSuperFrame)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mEncBitrateBoost, "qti-ext-enc-bitrate-boost")
+        DefineParam(mEncBitrateBoost, "qti-ext-enc-bitrate-boost-margin")
             .withDefault(new C2QtiEncBitrateBoostTuning(-1))
             .withFields({C2F(mEncBitrateBoost, value).inRange(-1, 100)})
             .withSetter(Setter<decltype(*mEncBitrateBoost)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mEncNativeRecording, "qti-ext-enc-native-recording")
+        DefineParam(mEncNativeRecording, "qti-ext-enc-info-native_recording")
             .withDefault(new C2QtiEncNativeRecordingTuning(0))
             .withFields({C2F(mEncNativeRecording, value).inRange(0, 1)})
             .withSetter(Setter<decltype(*mEncNativeRecording)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mEncAvTimerTimestamps, "qti-ext-enc-avtimer-timestamps")
+        DefineParam(mEncAvTimerTimestamps, "qti-ext-enc-timestamp-source-avtimer")
             .withDefault(new C2QtiEncAvTimerTimestampsTuning(0))
             .withFields({C2F(mEncAvTimerTimestamps, value).inRange(0, 1)})
             .withSetter(Setter<decltype(*mEncAvTimerTimestamps)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mEncVbvDelay, "qti-ext-enc-vbv-delay")
+        DefineParam(mEncVbvDelay, "qti-ext-enc-vbvdelay")
             .withDefault(new C2QtiEncVbvDelayTuning(0))
             .withFields({C2F(mEncVbvDelay, value).inRange(0, 1000)})
             .withSetter(Setter<decltype(*mEncVbvDelay)>::NonStrictValueWithNoDeps)
@@ -1344,17 +1336,17 @@ void OpenC2Interface::initEncoderParams() {
     addParameter(
         DefineParam(mEncDynamicFrameRate, "qti-ext-enc-dynamic-frame-rate")
             .withDefault(new C2QtiEncDynamicFrameRateTuning(0.0f))
-            .withFields({C2F(mEncDynamicFrameRate, value).inRange(0.0f, 960.0f)})
+            .withFields({C2F(mEncDynamicFrameRate, value).inRange(0.0f, static_cast<float>(mDesc.maxFrameRate))})
             .withSetter(Setter<decltype(*mEncDynamicFrameRate)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
         DefineParam(mEncFrameQp, "qti-ext-enc-frame-qp")
             .withDefault(new C2QtiEncFrameQpInfo(0))
-            .withFields({C2F(mEncFrameQp, value).inRange(0, 51)})
+            .withFields({C2F(mEncFrameQp, value).inRange(minQpBound, maxQpBound)})
             .withSetter(Setter<decltype(*mEncFrameQp)>::NonStrictValueWithNoDeps)
             .build());
     addParameter(
-        DefineParam(mEncVp8RefFrame, "qti-ext-enc-vp8-ref-frame")
+        DefineParam(mEncVp8RefFrame, "qti-ext-enc-vp8-refframe")
             .withDefault(new C2QtiEncVp8RefFrameTuning(0))
             .withFields({C2F(mEncVp8RefFrame, value).inRange(0, 1)})
             .withSetter(Setter<decltype(*mEncVp8RefFrame)>::NonStrictValueWithNoDeps)
@@ -1371,8 +1363,8 @@ void OpenC2Interface::initEncoderParams() {
         DefineParam(mEncLtr, "qti-ext-enc-ltr")
             .withDefault(new C2QtiEncLtrTuning(-1, -1))
             .withFields({
-                C2F(mEncLtr, markFrame).inRange(-1, std::max<int32_t>(0, maxLtr)),
-                C2F(mEncLtr, useFrame).inRange(-1, std::max<int32_t>(0, maxLtr)),
+                C2F(mEncLtr, markFrame).inRange(-1, maxMark),
+                C2F(mEncLtr, useFrame).inRange(-1, maxUse),
             })
             .withSetter(Setter<decltype(*mEncLtr)>::NonStrictValuesWithNoDeps)
             .build());
@@ -1393,12 +1385,12 @@ uint32_t OpenC2Interface::getPixelFormat() const {
     if (mDesc.kind == C2Component::KIND_DECODER) {
         return mDecPixelFormat ? mDecPixelFormat->value : PixFmt::HAL_YCBCR_420_888;
     }
-    return mEncPixelFormat ? mEncPixelFormat->value : PixFmt::HAL_YCBCR_420_888;
+    return mDesc.kind == C2Component::KIND_ENCODER && mEncPixelFormat ? mEncPixelFormat->value : PixFmt::HAL_YCBCR_420_888;
 }
 
 uint32_t OpenC2Interface::getBitrate() const {
     auto lk = lock();
-    return mBitrate ? mBitrate->value : 4000000u;
+    return std::clamp(mBitrate ? mBitrate->value : 4000000u, 1u, mDesc.maxBitrate);
 }
 
 uint32_t OpenC2Interface::getBitrateMode() const {
@@ -1411,7 +1403,8 @@ float OpenC2Interface::getFrameRate() const {
     auto lk = lock();
     float fps = mDecFrameRate ? mDecFrameRate->value
                               : (mEncFrameRate ? mEncFrameRate->value : 30.0f);
-    return (std::isfinite(fps) && fps > 0.0f) ? fps : 30.0f;
+    return std::isfinite(fps) && fps > 0.0f
+            ? std::min(fps, static_cast<float>(mDesc.maxFrameRate)) : 30.0f;
 }
 
 uint32_t OpenC2Interface::getSyncFramePeriodFrames() const {
@@ -1425,7 +1418,8 @@ uint32_t OpenC2Interface::getSyncFramePeriodFrames() const {
     if (mSyncFramePeriod->value == 0) {
         return 1;
     }
-    const float configuredFps = mEncFrameRate ? mEncFrameRate->value : 30.0f;
+    const float configuredFps = mEncFrameRate
+            ? std::min(mEncFrameRate->value, static_cast<float>(mDesc.maxFrameRate)) : 30.0f;
     const double fps = std::isfinite(configuredFps) && configuredFps > 0.0f ? configuredFps : 30.0;
     const double frames = std::round(mSyncFramePeriod->value / 1000000.0 * fps);
     return static_cast<uint32_t>(std::clamp(frames, 1.0,
@@ -1446,14 +1440,23 @@ uint32_t OpenC2Interface::getLevel() const {
     return 0;
 }
 
-uint32_t OpenC2Interface::getIntraRefreshMode() const {
+bool OpenC2Interface::preferCyclicIntraRefresh() const {
     auto lk = lock();
-    return mIntraRefresh ? static_cast<uint32_t>(mIntraRefresh->mode) : 0u;
+    return mEncIntraRefreshType && mEncIntraRefreshType->value == 1;
 }
 
 float OpenC2Interface::getIntraRefreshPeriod() const {
     auto lk = lock();
     return mIntraRefresh ? mIntraRefresh->period : 0.0f;
+}
+
+void OpenC2Interface::updateIntraRefreshPeriod(uint32_t frames) {
+    auto lk = lock();
+    if (mIntraRefresh) {
+        mIntraRefresh->mode = frames ? C2Config::INTRA_REFRESH_ARBITRARY
+                                     : C2Config::INTRA_REFRESH_DISABLED;
+        mIntraRefresh->period = static_cast<float>(frames);
+    }
 }
 
 bool OpenC2Interface::getLowLatency() const {
@@ -1552,7 +1555,8 @@ uint32_t OpenC2Interface::getComplexity() const {
 
 float OpenC2Interface::getEncDynamicFrameRate() const {
     auto lk = lock();
-    return mEncDynamicFrameRate ? mEncDynamicFrameRate->value : 0.0f;
+    return mEncDynamicFrameRate
+            ? std::min(mEncDynamicFrameRate->value, static_cast<float>(mDesc.maxFrameRate)) : 0.0f;
 }
 
 uint32_t OpenC2Interface::getQuality() const {
@@ -1677,6 +1681,36 @@ uint32_t OpenC2Interface::getPrependHeaderMode() const {
                           : static_cast<uint32_t>(C2Config::PREPEND_HEADER_TO_ALL_SYNC);
 }
 
+int32_t OpenC2Interface::getEncBitrateModeExt() const {
+    return mEncBitrateModeExt ? mEncBitrateModeExt->value : 0;
+}
+
+bool OpenC2Interface::getEncHdr10PlusInput(std::vector<uint8_t>* out) const {
+    if (!out) return false;
+    if (mEncHdr10Plus && mEncHdr10Plus->flexCount() > 0) {
+        out->assign(mEncHdr10Plus->m.value, mEncHdr10Plus->m.value + mEncHdr10Plus->flexCount());
+        return true;
+    }
+    if (mEncHdrDynamic && mEncHdrDynamic->flexCount() > 0 &&
+        mEncHdrDynamic->m.type_ == C2Config::HDR_DYNAMIC_METADATA_TYPE_SMPTE_2094_40) {
+        out->assign(mEncHdrDynamic->m.data, mEncHdrDynamic->m.data + mEncHdrDynamic->flexCount());
+        return true;
+    }
+    return false;
+}
+
+int32_t OpenC2Interface::getEncVbvDelay() const {
+    return mEncVbvDelay ? mEncVbvDelay->value : 0;
+}
+
+int32_t OpenC2Interface::getEncBaseLayerPid() const {
+    return mEncBaseLayerPid ? mEncBaseLayerPid->value : 0;
+}
+
+int32_t OpenC2Interface::getLogStatsDelayMs() const {
+    return mLogStatsDelay ? mLogStatsDelay->value : 0;
+}
+
 int32_t OpenC2Interface::getEncEntropyMode() const {
     auto lk = lock();
     return mEncEntropyMode ? mEncEntropyMode->value : -1;
@@ -1711,7 +1745,7 @@ uint32_t OpenC2Interface::getSliceSpacingBytes() const {
     if (!mEncErrorCorrection || mEncErrorCorrection->resyncMarkerSpacingBits <= 0) {
         return 0u;
     }
-    return static_cast<uint32_t>((mEncErrorCorrection->resyncMarkerSpacingBits + 7) >> 3);
+    return (static_cast<uint32_t>(mEncErrorCorrection->resyncMarkerSpacingBits) + 7u) / 8u;
 }
 
 uint32_t OpenC2Interface::getLtrCount() const {
@@ -1779,7 +1813,7 @@ bool OpenC2Interface::getHdrStaticOutput(C2HdrStaticMetadataStruct* out) const {
 bool OpenC2Interface::getQpRange(int32_t* minQp, int32_t* maxQp) const {
     auto lk = lock();
     if (!mQp || mQp->flexCount() == 0) return false;
-    int32_t lo = 51, hi = 1;
+    int32_t lo = INT32_MAX, hi = 0;
     for (size_t i = 0; i < mQp->flexCount(); ++i) {
         lo = std::min(lo, mQp->m.values[i].min);
         hi = std::max(hi, mQp->m.values[i].max);
@@ -1795,9 +1829,9 @@ bool OpenC2Interface::getQpBounds(int32_t* minI, int32_t* maxI,
                                   int32_t* minB, int32_t* maxB) const {
     auto lk = lock();
     if (!mQp || mQp->flexCount() == 0) return false;
-    int32_t loI = 51, hiI = 1;
-    int32_t loP = 51, hiP = 1;
-    int32_t loB = 51, hiB = 1;
+    int32_t loI = INT32_MAX, hiI = 0;
+    int32_t loP = INT32_MAX, hiP = 0;
+    int32_t loB = INT32_MAX, hiB = 0;
     bool hasI = false, hasP = false, hasB = false;
     for (size_t i = 0; i < mQp->flexCount(); ++i) {
         const auto& v = mQp->m.values[i];
@@ -1862,6 +1896,9 @@ void OpenC2Interface::updateOutputSize(uint32_t width, uint32_t height) {
     if (mDecSize) {
         mDecSize->width = width;
         mDecSize->height = height;
+        if (mMaxSize) {
+            UpdateMaxPictureSize(*mMaxSize, *mDecSize, mDesc.codecType == CodecType::HEIC);
+        }
     }
 }
 
@@ -1893,7 +1930,7 @@ void OpenC2Interface::updateOutputDelay(uint32_t delay) {
 void OpenC2Interface::resetOutputDelay() {
     auto lk = lock();
     if (mActualOutputDelay) {
-        mActualOutputDelay->value = mDesc.isLowLatency ? 4u : (mDesc.isSecure ? 11u : 12u);
+        mActualOutputDelay->value = InitialDecoderDelay(mDesc.isSecure, mDesc.isLowLatency);
     }
 }
 
@@ -1981,7 +2018,47 @@ c2_status_t OpenC2ComponentInterface::config_vb(
         const std::vector<C2Param*>& params,
         c2_blocking_t mayBlock,
         std::vector<std::unique_ptr<C2SettingResult>>* const failures) {
-    c2_status_t st = mHelper->config(params, mayBlock, failures);
+    const size_t previousFailures = failures ? failures->size() : 0;
+    // CCodec can send the maximum before the picture in the same request.
+    // Validate against the new stream size, not the preceding picture.
+    std::vector<C2Param*> ordered;
+    auto limit = std::find_if(params.begin(), params.end(), [](C2Param* param) {
+        auto* size = param ? C2StreamMaxPictureSizeTuning::output::From(param) : nullptr;
+        return size && size->stream() == 0;
+    });
+    if (limit != params.end()) {
+        auto picture = std::find_if(limit + 1, params.end(), [](C2Param* param) {
+            auto* size = param ? C2StreamPictureSizeInfo::output::From(param) : nullptr;
+            return size && size->stream() == 0;
+        });
+        if (picture != params.end()) {
+            ordered = params;
+            std::rotate(ordered.begin() + (limit - params.begin()),
+                        ordered.begin() + (picture - params.begin()),
+                        ordered.begin() + (picture - params.begin()) + 1);
+        }
+    }
+    c2_status_t st = mHelper->config(ordered.empty() ? params : ordered, mayBlock, failures);
+    // Some Codec2 helpers return success even when a strict limit was rejected.
+    if (st == C2_OK && failures && failures->size() > previousFailures) {
+        C2StreamMaxPictureSizeTuning::output limit(0u);
+        for (size_t i = previousFailures; i < failures->size(); ++i) {
+            const auto& failure = (*failures)[i];
+            if (!failure || failure->failure != C2SettingResult::BAD_VALUE) continue;
+            const auto& field = failure->field.paramOrField;
+            if (field == C2ParamField(&limit, &limit.width) ||
+                field == C2ParamField(&limit, &limit.height)) {
+                st = C2_BAD_VALUE;
+                break;
+            }
+        }
+    }
+#ifdef DEBUG
+    if (st != C2_OK || (failures && failures->size() > previousFailures)) {
+        OPENC2_DEBUG("Config node=%u status=%d inputs=%zu failures=%zu", unsigned(mId),
+                     int(st), params.size(), failures ? failures->size() - previousFailures : 0);
+    }
+#endif
     std::function<void()> cb;
     {
         std::lock_guard<std::mutex> lk(mConfigCbLock);

@@ -7,12 +7,12 @@
  * See LICENSE for the full license text.
  */
 
+// Register the AIDL Codec2 component store and serve Binder requests.
 #define LOG_TAG "vendor.qti.media.c2-service"
 
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 #include <codec2/aidl/ComponentStore.h>
-#include <log/log.h>
 #include <minijail.h>
 
 #include <csignal>
@@ -29,7 +29,7 @@ static constexpr const char* kExtSeccompPolicyPath =
 
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
-    ALOGI("OpenC2 v%s AIDL HAL service starting...", OPENC2_VERSION_STRING);
+    OPENC2_INFO("OpenC2 v%s AIDL HAL service starting...", OPENC2_VERSION_STRING);
 
     android::SetUpMinijail(kBaseSeccompPolicyPath, kExtSeccompPolicyPath);
 
@@ -42,7 +42,7 @@ int main(int argc, char** argv) {
 
     std::shared_ptr<C2ComponentStore> c2Store = openc2::OpenC2Store::Create();
     if (!c2Store) {
-        ALOGE("Failed to create OpenC2Store");
+        OPENC2_ERROR("Failed to create OpenC2Store");
         return 1;
     }
 
@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
     std::shared_ptr<ComponentStore> service =
             ::ndk::SharedRefBase::make<ComponentStore>(c2Store);
     if (!service) {
-        ALOGE("Cannot create Codec2 AIDL ComponentStore wrapper");
+        OPENC2_ERROR("Cannot create Codec2 AIDL ComponentStore wrapper");
         return 1;
     }
 
@@ -58,11 +58,11 @@ int main(int argc, char** argv) {
     binder_status_t status =
             AServiceManager_addService(service->asBinder().get(), instance.c_str());
     if (status != STATUS_OK) {
-        ALOGE("Cannot register %s (status=%d)", instance.c_str(), status);
+        OPENC2_ERROR("Cannot register %s (status=%d)", instance.c_str(), status);
         return 1;
     }
 
-    ALOGI("Registered %s", instance.c_str());
+    OPENC2_INFO("Registered %s", instance.c_str());
     ABinderProcess_joinThreadPool();
     return 0;
 }

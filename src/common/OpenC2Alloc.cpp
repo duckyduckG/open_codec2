@@ -7,6 +7,8 @@
  * See LICENSE for the full license text.
  */
 
+// Allocate a codec buffer and manage its CPU mapping and file descriptor.
+
 #define LOG_TAG "OpenC2Alloc"
 
 #include "OpenC2Alloc.h"
@@ -17,7 +19,6 @@
 #include "OpenC2Ion.h"
 #endif
 #include <linux/dma-buf.h>
-#include <log/log.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -33,10 +34,14 @@ namespace openc2 {
 namespace {
 static constexpr size_t kAlignment = 4096;
 
-static void DoDmaBufSync(int fd, uint64_t flags) {
+static bool DoDmaBufSync(int fd, uint64_t flags) {
     struct dma_buf_sync sync {};
     sync.flags = flags;
-    while (::ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) != 0 && errno == EINTR) {}
+    int rc;
+    do {
+        rc = ::ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+    } while (rc < 0 && errno == EINTR);
+    return rc == 0;
 }
 }  // namespace
 
@@ -78,13 +83,29 @@ bool OpenC2Alloc::alloc(size_t bytes, bool cached, bool mapCpu) {
     if (mapCpu) {
         void* p = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, dmabufFd, 0);
         if (p == MAP_FAILED) {
-            ALOGE("mmap(fd=%d, len=%zu) failed: %s", dmabufFd, size, std::strerror(errno));
+            OPENC2_ERROR("mmap(fd=%d, len=%zu) failed: %s", dmabufFd, size, std::strerror(errno));
             reset();
             return false;
         }
         vaddr = p;
     }
     return true;
+}
+
+bool OpenC2Alloc::beginRead(int fd) {
+    return DoDmaBufSync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+}
+
+bool OpenC2Alloc::endRead(int fd) {
+    return DoDmaBufSync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+}
+
+bool OpenC2Alloc::beginWrite(int fd) {
+    return DoDmaBufSync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+}
+
+bool OpenC2Alloc::endWrite(int fd) {
+    return DoDmaBufSync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 }
 
 void OpenC2Alloc::syncStart(bool forWrite) const {

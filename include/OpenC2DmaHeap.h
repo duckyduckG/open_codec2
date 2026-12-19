@@ -9,7 +9,11 @@
 
 #pragma once
 
+// Allocate a DMA-BUF from a system heap and report the cache policy used.
+
 #include <cstddef>
+
+#include "OpenC2Debug.h"
 
 namespace openc2 {
 

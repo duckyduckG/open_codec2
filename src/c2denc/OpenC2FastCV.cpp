@@ -7,9 +7,13 @@
  * See LICENSE for the full license text.
  */
 
+// Mirror linear video on the CPU while preserving the order of each chroma pair.
+
 #include "OpenC2FastCV.h"
 
-#include <algorithm>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <cstring>
 
 namespace openc2 {
@@ -18,6 +22,7 @@ bool OpenC2FastCV::FlipNv12(const uint8_t* srcY, uint32_t srcStride, uint32_t sr
                             uint8_t* dstY, uint32_t dstStride, uint32_t dstScanlines,
                             uint32_t width, uint32_t height, FlipDir dir) {
     if (!srcY || !dstY || srcY == dstY || width < 2 || height < 2 ||
+        ((width | height) & 1u) || dir > FlipDir::BOTH ||
         srcStride < width || dstStride < width ||
         srcScanlines < height || dstScanlines < height) {
         return false;
@@ -39,7 +44,14 @@ bool OpenC2FastCV::FlipNv12(const uint8_t* srcY, uint32_t srcStride, uint32_t sr
         if (!flipH) {
             std::memcpy(dRow, sRow, width);
         } else {
-            for (uint32_t x = 0; x < width; ++x) {
+            uint32_t x = 0;
+#if defined(__ARM_NEON)
+            for (; width - x >= 16; x += 16) {
+                const auto v = vrev64q_u8(vld1q_u8(sRow + width - x - 16));
+                vst1q_u8(dRow + x, vextq_u8(v, v, 8));
+            }
+#endif
+            for (; x < width; ++x) {
                 dRow[x] = sRow[width - 1u - x];
             }
         }
@@ -53,7 +65,15 @@ bool OpenC2FastCV::FlipNv12(const uint8_t* srcY, uint32_t srcStride, uint32_t sr
         if (!flipH) {
             std::memcpy(dRow, sRow, uvPairs * sizeof(uint16_t));
         } else {
-            for (uint32_t x = 0; x < uvPairs; ++x) {
+            uint32_t x = 0;
+#if defined(__ARM_NEON)
+            for (; uvPairs - x >= 8; x += 8) {
+                const auto pairs = vld1q_u8(sRow + width - 2 * x - 16);
+                const auto v = vreinterpretq_u8_u16(vrev64q_u16(vreinterpretq_u16_u8(pairs)));
+                vst1q_u8(dRow + 2 * x, vextq_u8(v, v, 8));
+            }
+#endif
+            for (; x < uvPairs; ++x) {
                 const uint32_t srcPair = 2u * (uvPairs - 1u - x);
                 dRow[2u * x] = sRow[srcPair];
                 dRow[2u * x + 1u] = sRow[srcPair + 1u];

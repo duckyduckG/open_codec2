@@ -7,6 +7,8 @@
  * See LICENSE for the full license text.
  */
 
+// Import graphics handles and read their backing storage and layout.
+
 #define LOG_TAG "OpenC2Gralloc"
 
 #include "OpenC2Gralloc.h"
@@ -18,7 +20,6 @@
 #include <android/hardware/graphics/mapper/3.0/IMapper.h>
 #endif
 #include <gr_priv_handle.h>
-#include <log/log.h>
 #include <limits>
 #include <sys/stat.h>
 
@@ -47,7 +48,7 @@ OpenC2Gralloc::OpenC2Gralloc() {
     auto* holder = new MapperHolder();
     holder->mapper = MapperNs::IMapper::getService();
     if (holder->mapper == nullptr) {
-        ALOGE("Failed to get %s service", kMapperTag);
+        OPENC2_ERROR("Failed to get %s service", kMapperTag);
     }
     mMapperImpl = holder;
 }
@@ -66,6 +67,7 @@ bool OpenC2Gralloc::inspectPrivateHandle(const native_handle_t* importedHandle,
     outInfo->fd = h->fd;
     outInfo->metaFd = h->fd_metadata;
     outInfo->size = h->size;
+    outInfo->offset = h->offset;
     outInfo->format = h->format;
     outInfo->flags = h->flags;
     outInfo->width = static_cast<uint32_t>(h->width > 0 ? h->width : 0);
@@ -76,11 +78,11 @@ bool OpenC2Gralloc::inspectPrivateHandle(const native_handle_t* importedHandle,
 
     if (outInfo->size == 0) {
         struct stat st {};
-        if (::fstat(h->fd, &st) == 0 && st.st_size > 0) {
+        if (::fstat(h->fd, &st) == 0 && st.st_size > 0 && st.st_size <= UINT32_MAX) {
             outInfo->size = static_cast<uint32_t>(st.st_size);
         }
     }
-    return outInfo->size > 0;
+    return outInfo->offset < outInfo->size;
 }
 
 native_handle_t* OpenC2Gralloc::importGraphicHandle(const C2Handle* c2Handle,
@@ -90,7 +92,7 @@ native_handle_t* OpenC2Gralloc::importGraphicHandle(const C2Handle* c2Handle,
     }
     native_handle_t* unwrapped = android::UnwrapNativeCodec2GrallocHandle(c2Handle);
     if (!unwrapped) {
-        ALOGE("UnwrapNativeCodec2GrallocHandle failed");
+        OPENC2_ERROR("UnwrapNativeCodec2GrallocHandle failed");
         return nullptr;
     }
 
@@ -108,19 +110,19 @@ native_handle_t* OpenC2Gralloc::importGraphicHandle(const C2Handle* c2Handle,
             if (err == MapperNs::Error::NONE) {
                 imported = buf;
             } else {
-                ALOGE("IMapper::importBuffer error=%d", static_cast<int>(err));
+                OPENC2_ERROR("IMapper::importBuffer error=%d", static_cast<int>(err));
             }
         });
     native_handle_delete(unwrapped);
 
     if (!ret.isOk() || !imported) {
-        ALOGE("IMapper::importBuffer transaction failed");
+        OPENC2_ERROR("IMapper::importBuffer transaction failed");
         return nullptr;
     }
 
     auto* nh = static_cast<native_handle_t*>(imported);
     if (outInfo && !inspectPrivateHandle(nh, outInfo)) {
-        ALOGE("Imported private_handle_t has invalid fd/size");
+        OPENC2_ERROR("Imported private_handle_t has invalid fd/size");
         holder->mapper->freeBuffer(nh);
         return nullptr;
     }

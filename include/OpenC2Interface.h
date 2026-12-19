@@ -9,10 +9,10 @@
 
 #pragma once
 
+// Define the standard and vendor parameters exposed by each Codec2 component.
+
 #include <C2Component.h>
 #include <C2Config.h>
-#include <QtiGrallocDefs.h>
-#include <system/graphics-base-v1.0.h>
 #include <util/C2InterfaceHelper.h>
 
 #include <functional>
@@ -20,23 +20,14 @@
 #include <mutex>
 #include <vector>
 
+#include "OpenC2Debug.h"
+#include "OpenC2PixelFormat.h"
 #include "OpenC2Registry.h"
 
 namespace openc2 {
 
-// Standard HAL / QCOM Venus pixel formats
-namespace PixFmt {
-static constexpr uint32_t HAL_YCRCB_420_SP    = HAL_PIXEL_FORMAT_YCRCB_420_SP;             /* 0x11 */
-static constexpr uint32_t HAL_IMPL_DEFINED    = HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED;    /* 0x22 */
-static constexpr uint32_t HAL_YCBCR_420_888   = HAL_PIXEL_FORMAT_YCBCR_420_888;             /* 0x23 */
-static constexpr uint32_t HAL_NV12_ENCODEABLE = HAL_PIXEL_FORMAT_NV12_ENCODEABLE;           /* 0x102 */
-static constexpr uint32_t HAL_NV12_HEIF       = HAL_PIXEL_FORMAT_NV12_HEIF;                 /* 0x116 */
-static constexpr uint32_t VENUS_NV12          = HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS;        /* 0x7FA30C04 */
-static constexpr uint32_t VENUS_NV12_UBWC     = HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS_UBWC;   /* 0x7FA30C06 */
-static constexpr uint32_t VENUS_TP10_UBWC     = HAL_PIXEL_FORMAT_YCbCr_420_TP10_UBWC;       /* 0x7FA30C09 */
-static constexpr uint32_t VENUS_P010          = HAL_PIXEL_FORMAT_YCbCr_420_P010_VENUS;      /* 0x7FA30C0A */
-static constexpr uint32_t VENUS_NV12_HEIF     = 0x7FA30C0Bu;                                /* QCOM legacy NV12 HEIF */
-}  // namespace PixFmt
+// Encoders and decoders share the same VIDC session pool.
+inline constexpr uint32_t kVidcSessionResource = C2PlatformConfig::VENDOR_START;
 
 // QTI vendor C2 parameter indices & structs (matching Codec2 structs)
 enum QtiVendorParamIndex : C2Param::type_index_t {
@@ -87,6 +78,8 @@ enum QtiVendorParamIndex : C2Param::type_index_t {
     kParamIndexQtiDecRenderFrameRate      = C2Param::TYPE_INDEX_VENDOR_START + 0x12B,
     kParamIndexQtiDecVideoRefreshRate     = C2Param::TYPE_INDEX_VENDOR_START + 0x12C,
     kParamIndexQtiDecCapsVtDriverVersion  = C2Param::TYPE_INDEX_VENDOR_START + 0x12D,
+    kParamIndexQtiEncIntraRefreshType     = C2Param::TYPE_INDEX_VENDOR_START + 0x12E,
+    kParamIndexQtiLogStatsDelay           = C2Param::TYPE_INDEX_VENDOR_START + 0x12F,
 };
 
 struct C2QtiDecPictureOrderStruct {
@@ -197,6 +190,10 @@ typedef C2GlobalParam<C2Info, C2QtiEncCapsTemporalLayersStruct, kParamIndexQtiEn
         C2QtiEncCapsTemporalLayersInfo;
 
 // Lahaina / Kona extended vendor parameter typedefs
+typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexQtiEncIntraRefreshType>
+        C2QtiEncIntraRefreshTypeTuning;
+typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexQtiLogStatsDelay>
+        C2QtiLogStatsDelayTuning;
 typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexQtiEncMirror> C2QtiEncMirrorTuning;
 typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexQtiEncCvpMetadata> C2QtiEncCvpMetadataTuning;
 typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexQtiEncCvpSkipRatio> C2QtiEncCvpSkipRatioTuning;
@@ -246,8 +243,9 @@ public:
     uint32_t getSyncFramePeriodFrames() const;
     uint32_t getProfile() const;
     uint32_t getLevel() const;
-    uint32_t getIntraRefreshMode() const;
+    bool preferCyclicIntraRefresh() const;
     float getIntraRefreshPeriod() const;
+    void updateIntraRefreshPeriod(uint32_t frames);
     bool getLowLatency() const;
     bool getSyncFrameRequestAndClear();
     C2BlockPool::local_id_t getOutputPoolId() const;
@@ -287,6 +285,7 @@ public:
     float getDecRenderFrameRate() const;
     bool getDecDeinterlace() const;
     uint32_t getPrependHeaderMode() const;
+    int32_t getEncBitrateModeExt() const;
     int32_t getEncEntropyMode() const;
     bool getEncInitQp(int32_t* qpI, int32_t* qpP, int32_t* qpB,
                       bool* enI, bool* enP, bool* enB) const;
@@ -297,6 +296,10 @@ public:
     bool getLtrUseFrameAndClear(int32_t* outIdx);
     bool getHdrStaticInput(C2HdrStaticMetadataStruct* out) const;
     bool getHdrStaticOutput(C2HdrStaticMetadataStruct* out) const;
+    bool getEncHdr10PlusInput(std::vector<uint8_t>* out) const;
+    int32_t getEncVbvDelay() const;
+    int32_t getEncBaseLayerPid() const;
+    int32_t getLogStatsDelayMs() const;
     bool getQpRange(int32_t* minQp, int32_t* maxQp) const;
     bool getQpBounds(int32_t* minI, int32_t* maxI,
                      int32_t* minP, int32_t* maxP,
@@ -332,6 +335,7 @@ private:
     std::shared_ptr<C2ComponentDomainSetting> mDomain;
     std::shared_ptr<C2ComponentKindSetting> mKind;
     std::shared_ptr<C2ApiFeaturesSetting> mApiFeatures;
+    std::shared_ptr<C2ResourcesNeededTuning> mResourcesNeeded;
     std::shared_ptr<C2PortMediaTypeSetting::input> mInputMediaType;
     std::shared_ptr<C2PortMediaTypeSetting::output> mOutputMediaType;
     std::shared_ptr<C2StreamBufferTypeSetting::input> mInputFormat;
@@ -376,6 +380,8 @@ private:
     std::shared_ptr<C2StreamSyncFrameIntervalTuning::output> mSyncFramePeriod;
     std::shared_ptr<C2StreamRequestSyncFrameTuning::output> mRequestSync;
     std::shared_ptr<C2StreamIntraRefreshTuning::output> mIntraRefresh;
+    std::shared_ptr<C2QtiEncIntraRefreshTypeTuning> mEncIntraRefreshType;
+    std::shared_ptr<C2QtiLogStatsDelayTuning> mLogStatsDelay;
     std::shared_ptr<C2StreamQualityTuning::output> mQuality;
     std::shared_ptr<C2StreamGopTuning::output> mGop;
     std::shared_ptr<C2StreamRotationInfo::input> mRotation;

@@ -9,7 +9,9 @@
 
 #pragma once
 
-#define OPENC2_VERSION_MAJOR 1
+// Define the OpenC2 release version reported by the HAL.
+
+#define OPENC2_VERSION_MAJOR 2
 #define OPENC2_VERSION_MINOR 0
 #define OPENC2_VERSION_PATCH 0
-#define OPENC2_VERSION_STRING "1.0.0"
+#define OPENC2_VERSION_STRING "2.0.0"

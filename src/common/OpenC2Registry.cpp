@@ -7,11 +7,12 @@
  * See LICENSE for the full license text.
  */
 
+// Build the component list from vendor XML and probed hardware capabilities.
+
 #define LOG_TAG "OpenC2Registry"
 
 #include "OpenC2Registry.h"
 
-#include <log/log.h>
 
 #include <algorithm>
 #include <cctype>
@@ -169,7 +170,7 @@ static bool LoadDescriptorsFromXml(const char* path, std::vector<CodecDescriptor
             if (isClosing) {
                 if (inCodec) {
                     const auto caps = ProbeHardwareCaps(
-                        cur.kind == C2Component::KIND_DECODER, cur.codecType, cur.isSecure);
+                        cur.kind, cur.codecType, cur.isSecure);
                     if (caps.probed) {
                         if (!hasSizeLimit) {
                             cur.minWidth = caps.minWidth;
@@ -183,12 +184,14 @@ static bool LoadDescriptorsFromXml(const char* path, std::vector<CodecDescriptor
                             cur.minHeight = std::max(cur.minHeight, caps.minHeight);
                         }
                     }
+                    if (caps.maxBitrate) cur.maxBitrate = std::min(cur.maxBitrate, caps.maxBitrate);
+                    if (caps.maxFrameRate) cur.maxFrameRate = std::min(cur.maxFrameRate, caps.maxFrameRate);
                     out->push_back(std::move(cur));
                     inCodec = false;
                 }
                 continue;
             }
-            if (!inDecoders && !inEncoders) continue;
+            if (inDecoders == inEncoders) continue;
 
             std::string name = ExtractAttr(tag, "name");
             std::string type = ExtractAttr(tag, "type");
@@ -200,7 +203,8 @@ static bool LoadDescriptorsFromXml(const char* path, std::vector<CodecDescriptor
             cur = CodecDescriptor{};
             cur.c2Name = name;
             cur.mediaType = type;
-            cur.kind = inDecoders ? C2Component::KIND_DECODER : C2Component::KIND_ENCODER;
+            if (inDecoders) cur.kind = C2Component::KIND_DECODER;
+            if (inEncoders) cur.kind = C2Component::KIND_ENCODER;
             cur.domain = (type.rfind("image/", 0) == 0)
                              ? C2Component::DOMAIN_IMAGE
                              : C2Component::DOMAIN_VIDEO;
@@ -297,10 +301,14 @@ static std::vector<CodecDescriptor> BuildFallbackDescriptors() {
     static const BaseEntry kMinimal[] = {
         {"c2.qti.avc.decoder", "video/avc",
          C2Component::KIND_DECODER, C2Component::DOMAIN_VIDEO, CodecType::AVC, false, false, false},
+        {"c2.qti.avc.decoder.low_latency", "video/avc",
+         C2Component::KIND_DECODER, C2Component::DOMAIN_VIDEO, CodecType::AVC, false, true, false},
         {"c2.qti.avc.decoder.secure", "video/avc",
          C2Component::KIND_DECODER, C2Component::DOMAIN_VIDEO, CodecType::AVC, true, false, false},
         {"c2.qti.hevc.decoder", "video/hevc",
          C2Component::KIND_DECODER, C2Component::DOMAIN_VIDEO, CodecType::HEVC, false, false, false},
+        {"c2.qti.hevc.decoder.low_latency", "video/hevc",
+         C2Component::KIND_DECODER, C2Component::DOMAIN_VIDEO, CodecType::HEVC, false, true, false},
         {"c2.qti.hevc.decoder.secure", "video/hevc",
          C2Component::KIND_DECODER, C2Component::DOMAIN_VIDEO, CodecType::HEVC, true, false, false},
         {"c2.qti.vp9.decoder", "video/x-vnd.on2.vp9",
@@ -311,10 +319,20 @@ static std::vector<CodecDescriptor> BuildFallbackDescriptors() {
          C2Component::KIND_DECODER, C2Component::DOMAIN_VIDEO, CodecType::VP8, false, false, false},
         {"c2.qti.mpeg2.decoder", "video/mpeg2",
          C2Component::KIND_DECODER, C2Component::DOMAIN_VIDEO, CodecType::MPEG2, false, false, false},
+        {"c2.qti.mpeg2.decoder.secure", "video/mpeg2",
+         C2Component::KIND_DECODER, C2Component::DOMAIN_VIDEO, CodecType::MPEG2, true, false, false},
         {"c2.qti.avc.encoder", "video/avc",
          C2Component::KIND_ENCODER, C2Component::DOMAIN_VIDEO, CodecType::AVC, false, false, false},
+        {"c2.qti.avc.encoder.secure", "video/avc",
+         C2Component::KIND_ENCODER, C2Component::DOMAIN_VIDEO, CodecType::AVC, true, false, false},
         {"c2.qti.hevc.encoder", "video/hevc",
          C2Component::KIND_ENCODER, C2Component::DOMAIN_VIDEO, CodecType::HEVC, false, false, false},
+        {"c2.qti.hevc.encoder.secure", "video/hevc",
+         C2Component::KIND_ENCODER, C2Component::DOMAIN_VIDEO, CodecType::HEVC, true, false, false},
+        {"c2.qti.hevc.encoder.cq", "video/hevc",
+         C2Component::KIND_ENCODER, C2Component::DOMAIN_VIDEO, CodecType::HEVC, false, false, true},
+        {"c2.qti.heic.encoder", "image/vnd.android.heic",
+         C2Component::KIND_ENCODER, C2Component::DOMAIN_IMAGE, CodecType::HEIC, false, false, true},
         {"c2.qti.vp8.encoder", "video/x-vnd.on2.vp8",
          C2Component::KIND_ENCODER, C2Component::DOMAIN_VIDEO, CodecType::VP8, false, false, false},
     };
@@ -330,7 +348,7 @@ static std::vector<CodecDescriptor> BuildFallbackDescriptors() {
         d.isLowLatency = e.isLowLatency;
         d.isCqMode = e.isCqMode;
         const auto caps = ProbeHardwareCaps(
-            d.kind == C2Component::KIND_DECODER, d.codecType, d.isSecure);
+            d.kind, d.codecType, d.isSecure);
         if (caps.probed) {
             d.minWidth = caps.minWidth;
             d.minHeight = caps.minHeight;
@@ -340,6 +358,8 @@ static std::vector<CodecDescriptor> BuildFallbackDescriptors() {
                 d.maxBitrate = caps.maxBitrate;
             }
         }
+        if (caps.maxBitrate) d.maxBitrate = std::min(d.maxBitrate, caps.maxBitrate);
+        if (caps.maxFrameRate) d.maxFrameRate = std::min(d.maxFrameRate, caps.maxFrameRate);
         res.push_back(std::move(d));
     }
     return res;
@@ -349,7 +369,7 @@ static std::vector<CodecDescriptor> InitCodecDescriptors() {
     std::vector<CodecDescriptor> out;
     if (const char* envPath = std::getenv("OPENC2_CODECS_XML_PATH"); envPath && envPath[0]) {
         if (LoadDescriptorsFromXml(envPath, &out)) {
-            ALOGI("Loaded %zu codec descriptors from env %s", out.size(), envPath);
+            OPENC2_INFO("Loaded %zu codec descriptors from env %s", out.size(), envPath);
             return out;
         }
     }
@@ -360,11 +380,11 @@ static std::vector<CodecDescriptor> InitCodecDescriptors() {
     };
     for (const char* path : kXmlPaths) {
         if (LoadDescriptorsFromXml(path, &out)) {
-            ALOGI("Loaded %zu codec descriptors dynamically from %s", out.size(), path);
+            OPENC2_INFO("Loaded %zu codec descriptors dynamically from %s", out.size(), path);
             return out;
         }
     }
-    ALOGW("No media_codecs_c2.xml found; probing V4L2 driver caps for fallback codec list");
+    OPENC2_WARN("No media_codecs_c2.xml found; probing V4L2 driver caps for fallback codec list");
     return BuildFallbackDescriptors();
 }
 

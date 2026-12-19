@@ -9,6 +9,8 @@
 
 #pragma once
 
+// Queue compressed input and return decoded graphic blocks through Codec2.
+
 #include <C2Component.h>
 #include <cutils/native_handle.h>
 
@@ -26,6 +28,7 @@
 #include <vector>
 
 #include "OpenC2C2d.h"
+#include "OpenC2Debug.h"
 #include "OpenC2Interface.h"
 #include "OpenC2Alloc.h"
 #include "OpenC2OutputDelay.h"
@@ -35,7 +38,6 @@
 
 namespace openc2 {
 
-// V4L2 Venus video decoder component.
 class OpenC2Decoder : public C2Component,
                      public std::enable_shared_from_this<OpenC2Decoder> {
 public:
@@ -60,6 +62,10 @@ public:
     std::shared_ptr<C2ComponentInterface> intf() override;
 
 private:
+    static constexpr uint32_t kMinInputBufferBytes = 4u * 1024u;
+    static constexpr uint32_t kVp8CaptureGuardBytes = 4u * 1024u;
+    static constexpr c2_nsecs_t kFenceWaitNs = 50'000'000;
+
     enum class State {
         STOPPED,
         RUNNING,
@@ -79,6 +85,8 @@ private:
 
     struct CaptureSlot {  // V4L2 CAPTURE_MPLANE = decoded graphic output
         bool inUseByDriver = false;
+        uint64_t poolEpoch = 0;
+        bool surfaceBound = false;
         bool usesStaging = false; // True when stagingCapture was queued to V4L2 instead of block
         uint64_t assignedInode = 0;  // Pins dmabuf inode to fixed V4L2 slot + extradata buffer
         std::shared_ptr<C2GraphicBlock> block;
@@ -115,7 +123,11 @@ private:
     void onV4l2ReleaseUnqueuedBuf(uint32_t index, int fd, int64_t tsUs);
     void onV4l2FatalError(uint32_t eventType);
     static void OnOutputBufferDestroyed(const C2Buffer* buf, void* arg);
-    void onOutputBufferReleased();
+    struct OutputRelease {
+        std::weak_ptr<OpenC2Decoder> decoder;
+        uint64_t epoch;
+    };
+    void onOutputBufferReleased(uint64_t epoch);
     void recycleExtradataLocked(OpenC2Alloc& ed);
 
     // Hardware lifecycle
@@ -125,8 +137,8 @@ private:
     bool shouldDropForRenderRateLocked(int64_t timestampUs);
     void flushBeforeStopLocked(std::unique_lock<std::mutex>& lk);
     void teardownV4l2Locked(std::unique_lock<std::mutex>& lk);
-    bool configureCapturePortLocked(uint32_t reqW, uint32_t reqH, uint32_t v4l2PixFmt,
-                                    bool isStart = false);
+    bool configureCapturePortLocked(uint32_t reqW, uint32_t reqH, uint32_t v4l2PixFmt);
+    void updateOutputDelayLocked(uint32_t minimum);
     void releaseCaptureSlotsLocked();
     bool holdDpbRefLocked(int fd, uint64_t inode, native_handle_t* importedHandle);
     bool isDpbReferencedLocked(uint64_t inode) const;
@@ -144,6 +156,9 @@ private:
     void pumpOutputLocked(std::unique_lock<std::mutex>& lk);
     bool ensureBlockPoolLocked();
 
+    friend class OpenC2Debug;
+    OpenC2Debug mDebug;
+
     CodecDescriptor mDesc;
     std::shared_ptr<OpenC2Interface> mIntfHelper;
     std::shared_ptr<OpenC2ComponentInterface> mIntf;
@@ -155,6 +170,11 @@ private:
     State mState = State::STOPPED;
     std::shared_ptr<Listener> mListener;
     std::shared_ptr<C2BlockPool> mBlockPool;
+    // Pool ownership changes independently of allocation retry deadlines.
+    uint64_t mPoolEpoch = 0;
+    size_t mOutstandingOutputs = 0;
+    uint32_t mSurfaceBudget = 0;
+    C2BlockPool::local_id_t mRequestedPoolId = UINT64_MAX;
     C2BlockPool::local_id_t mBlockPoolId = UINT64_MAX;
     bool mInputEverQueued = false;
 
@@ -168,6 +188,8 @@ private:
     bool mDrainNoEosActive = false;
     bool mHasPendingNonEmptyEos = false;
     C2WorkOrdinalStruct mPendingNonEmptyEosOrdinal {};
+    bool mControlsDirty = false;
+    bool mDecodeOrderActive = false;
     int32_t mLastTimestampReorderDisable = -1;
     int32_t mLastV4l2Priority = -1;
     float mLastOperatingRate = 0.0f;
@@ -183,7 +205,9 @@ private:
     bool mEmitColorOnNextFrame = false;
     uint32_t mLeadingCorruptDropped = 0;
     bool mFetchFailedHard = false;
+    CapturePoolRetry mPoolRetry;
     bool mAllocRetryTimedOut = false;
+    bool mInputPaused = false;
     std::chrono::steady_clock::time_point mLastInputQueueTime {};
 
     // Negotiated output geometry / format (populated from V4L2 VIDIOC_G_FMT / REQBUFS)
@@ -208,6 +232,7 @@ private:
     uint32_t mOutputBufCount = 0;
     uint32_t mCaptureBufCount = 0;
     uint32_t mCaptureActiveLimit = 0;
+    uint32_t mPeakDelayRate = 0;
 
     std::vector<OutputSlot> mOutputSlots;
     std::vector<CaptureSlot> mCaptureSlots;
@@ -228,6 +253,12 @@ private:
     std::map<uint64_t, std::unique_ptr<C2Work>> mInFlightWork;
     std::deque<uint64_t> mInFlightOrder;
     std::unique_ptr<C2Work> mPendingEosWork;
+
+    struct CallbackGuard {
+        std::mutex lock;
+        OpenC2Decoder* owner = nullptr;
+    };
+    std::shared_ptr<CallbackGuard> mConfigGuard;
 
     bool mWorkerStop = false;
     std::thread mWorkerThread;

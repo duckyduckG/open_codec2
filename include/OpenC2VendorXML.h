@@ -9,9 +9,14 @@
 
 #pragma once
 
+// Read codec policy and feature switches from the vendor system properties XML.
+
+#include <C2Component.h>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+
+#include "OpenC2Debug.h"
 
 namespace openc2 {
 
@@ -19,10 +24,9 @@ namespace openc2 {
 inline constexpr int32_t DEFAULT_VIDEO_CONCEAL_COLOR_BLACK       = 0x08020010;  /* (0x80<<20)|(0x80<<10)|0x10 */
 inline constexpr int32_t DEFAULT_VIDEO_CONCEAL_COLOR_BLACK_10BIT = 0x20080040;  /* (0x200<<20)|(0x200<<10)|0x40 */
 
-// Lightweight reader for /vendor/etc/system_properties.xml.
-class OpenC2PlatformConfig {
+class OpenC2VendorXML {
 public:
-    static const OpenC2PlatformConfig& Get();
+    static const OpenC2VendorXML& Get();
 
     int32_t getInt32(const char* key, int32_t defaultVal) const;
     bool getBool(const char* key, bool defaultVal) const;
@@ -41,9 +45,11 @@ public:
     }
     // Bitmask: bit 0 (0x1) disables decoder HDR, bit 1 (0x2) disables encoder HDR.
     int32_t disableHdrMask() const { return getInt32("vidc_disable_hdr", 0); }
-    bool disableHdr(bool isDecoder = true) const {
+    bool disableHdr(C2Component::kind_t kind) const {
         const int32_t mask = disableHdrMask();
-        return (mask & (isDecoder ? 0x1 : 0x2)) != 0;
+        if (kind == C2Component::KIND_DECODER) return (mask & 0x1) != 0;
+        if (kind == C2Component::KIND_ENCODER) return (mask & 0x2) != 0;
+        return false;
     }
     // Legacy firmware compatibility flags (e.g. IRIS1 / older Venus firmware)
     bool decMpeg2UbwcOnly() const { return getBool("vidc_dec_mpeg2_ubwc_only", false); }
@@ -51,7 +57,7 @@ public:
     bool encDisable10BitHevc() const { return getBool("vidc_enc_disable_10bit_hevc", false); }
 
 private:
-    OpenC2PlatformConfig();
+    OpenC2VendorXML();
     void loadFromFile(const char* path);
 
     std::unordered_map<std::string, std::string> mProps;

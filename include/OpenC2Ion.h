@@ -9,7 +9,11 @@
 
 #pragma once
 
+// Allocate codec DMA-BUFs through the legacy ION allocator.
+
 #include <cstddef>
+
+#include "OpenC2Debug.h"
 
 namespace openc2 {
 

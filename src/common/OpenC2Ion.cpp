@@ -7,6 +7,8 @@
  * See LICENSE for the full license text.
  */
 
+// Allocate shared buffers through the ION backend.
+
 #define LOG_TAG "OpenC2Ion"
 
 #include "OpenC2Ion.h"
@@ -15,7 +17,6 @@
 #include <ion/ion.h>
 #include <linux/msm_ion.h>
 #include <linux/msm_ion_ids.h>
-#include <log/log.h>
 #include <unistd.h>
 
 #include <mutex>
@@ -29,7 +30,7 @@ int GetIonDeviceLocked() {
     if (sIonDev < 0) {
         sIonDev = ::ion_open();
         if (sIonDev < 0) {
-            ALOGE("ion_open failed: %d", sIonDev);
+            OPENC2_ERROR("ion_open failed: %d", sIonDev);
         }
     }
     return sIonDev;
@@ -53,7 +54,7 @@ int AllocateIonBuffer(size_t bytes, size_t alignment, bool cached) {
     const int rc = ::ion_alloc_fd(device, bytes, alignment, ION_HEAP(ION_SYSTEM_HEAP_ID),
                                   cached ? ION_FLAG_CACHED : 0u, &fd);
     if (rc != 0 || fd < 0) {
-        ALOGE("ion_alloc_fd(%zu bytes) failed: rc=%d errno=%d fd=%d", bytes, rc, errno, fd);
+        OPENC2_ERROR("ion_alloc_fd(%zu bytes) failed: rc=%d errno=%d fd=%d", bytes, rc, errno, fd);
         if (fd >= 0) ::close(fd);
         return -1;
     }

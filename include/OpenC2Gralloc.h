@@ -9,10 +9,14 @@
 
 #pragma once
 
+// Import graphic handles and expose their storage, layout and protection flags.
+
 #include <C2Buffer.h>
 #include <cutils/native_handle.h>
 #include <cstdint>
 #include <mutex>
+
+#include "OpenC2Debug.h"
 
 namespace openc2 {
 
@@ -20,6 +24,7 @@ struct GraphicHandleInfo {
     int fd = -1;
     int metaFd = -1;
     uint32_t size = 0;
+    uint32_t offset = 0;
     int32_t format = 0;
     int32_t flags = 0;
     uint32_t width = 0;

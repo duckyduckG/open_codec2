@@ -7,6 +7,8 @@
  * See LICENSE for the full license text.
  */
 
+// Feed compressed work to Venus and return decoded frames to the output pool.
+
 #define LOG_TAG "OpenC2Decoder"
 
 #include "OpenC2Decoder.h"
@@ -15,7 +17,6 @@
 #include <C2Config.h>
 #include <C2PlatformSupport.h>
 #include <linux/dma-buf.h>
-#include <log/log.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -29,12 +30,22 @@
 
 #include "OpenC2Caps.h"
 #include "OpenC2ColorUtils.h"
+#include "OpenC2Perf.h"
 #include "OpenC2Gralloc.h"
-#include "OpenC2PlatformConfig.h"
+#include "OpenC2VendorXML.h"
 
 namespace openc2 {
 
 namespace {
+
+// CCodec sends an untracked signal when the decoder pipeline pauses.
+// Returning C2_OK makes it request more input and queue the signal again.
+bool IsPauseSignal(const C2Work& work) {
+    return work.input.flags == C2FrameData::FLAG_DROP_FRAME &&
+           work.input.buffers.empty() && work.input.configUpdate.empty() &&
+           work.input.infoBuffers.empty();
+}
+
 static constexpr uint32_t kDefaultInputSlots = 8;
 static constexpr uint32_t kMinCaptureSlotTable = 32;  // Enough V4L2 slots so all BufferQueue pooled inodes pin 1:1 without eviction
 static constexpr uint32_t kCaptureSlotHeadroom = 20;  // Extra V4L2 slots above minCap for BufferQueue + SurfaceFlinger + RBR pool
@@ -78,18 +89,29 @@ OpenC2Decoder::OpenC2Decoder(const CodecDescriptor& desc,
                            std::shared_ptr<OpenC2Interface> intfHelper)
     : mDesc(desc),
       mIntfHelper(std::move(intfHelper)),
-      mIntf(std::make_shared<OpenC2ComponentInterface>(desc.c2Name, id, mIntfHelper)) {
-    mIntf->setOnConfigCallback([this]() {
-        std::lock_guard<std::mutex> lk(mLock);
-        mAllocRetryTimedOut = false;
-        mLastInputQueueTime = std::chrono::steady_clock::now();
-        notifyWorkerLocked();
+      mIntf(std::make_shared<OpenC2ComponentInterface>(desc.c2Name, id, mIntfHelper)),
+      mConfigGuard(std::make_shared<CallbackGuard>()) {
+    mConfigGuard->owner = this;
+    mIntf->setOnConfigCallback([guard = mConfigGuard]() {
+        std::lock_guard<std::mutex> glk(guard->lock);
+        if (!guard->owner) return;
+        auto* self = guard->owner;
+        std::lock_guard<std::mutex> lk(self->mLock);
+        self->mControlsDirty = true;
+        self->mPoolRetry.reset();
+        self->mAllocRetryTimedOut = false;
+        self->mLastInputQueueTime = std::chrono::steady_clock::now();
+        self->notifyWorkerLocked();
     });
 }
 
 OpenC2Decoder::~OpenC2Decoder() {
     if (mIntf) {
         mIntf->setOnConfigCallback(nullptr);
+    }
+    if (mConfigGuard) {
+        std::lock_guard<std::mutex> glk(mConfigGuard->lock);
+        mConfigGuard->owner = nullptr;
     }
     release();
 }
@@ -117,10 +139,16 @@ c2_status_t OpenC2Decoder::start() {
         return C2_BAD_STATE;
     }
 
+    mDebug.start(mDesc.isSecure);
+    ++mPoolEpoch;
+    mOutstandingOutputs = 0;
+    mInputPaused = false;
     mHwError = false;
     mFlushing = false;
     mEosReached = false;
     mHasPendingNonEmptyEos = false;
+    mDrainNoEosPending = false;
+    mDrainNoEosActive = false;
     mLastRenderTimestampUs = -1;
     mFlushDoneMask = 0;
     mInReconfig = false;
@@ -129,6 +157,7 @@ c2_status_t OpenC2Decoder::start() {
     mEmitColorOnNextFrame = true;
     mLeadingCorruptDropped = 0;
     mFetchFailedHard = false;
+    mPoolRetry.reset();
     mAllocRetryTimedOut = false;
     mLastInputQueueTime = std::chrono::steady_clock::now();
     mHasLastHdrStatic = false;
@@ -148,7 +177,7 @@ c2_status_t OpenC2Decoder::start() {
 
     mState = State::RUNNING;
     mWorkerThread = std::thread(&OpenC2Decoder::workerLoop, this);
-    ALOGI("[%s] started (%ux%u, v4l2Fmt=%s(0x%x), halFmt=%s(0x%x), in=%u, out=%u, planes=%u, secure=%d)",
+    OPENC2_INFO("[%s] started (%ux%u, v4l2Fmt=%s(0x%x), halFmt=%s(0x%x), in=%u, out=%u, planes=%u, secure=%d)",
           mDesc.c2Name.c_str(), mOutWidth, mOutHeight,
           V4l2Device::V4l2PixFmtName(mOutV4l2Fmt), mOutV4l2Fmt,
           V4l2Device::HalPixFmtName(mOutHalFormat), mOutHalFormat,
@@ -184,9 +213,10 @@ c2_status_t OpenC2Decoder::stop() {
     mBlockPool.reset();
     mBlockPoolId = UINT64_MAX;
     mInputEverQueued = false;
+    mPeakDelayRate = 0;
     mIntfHelper->resetOutputDelay();
     mState = State::STOPPED;
-    ALOGI("[%s] stopped", mDesc.c2Name.c_str());
+    OPENC2_INFO("[%s] stopped", mDesc.c2Name.c_str());
     return C2_OK;
 }
 
@@ -216,6 +246,7 @@ c2_status_t OpenC2Decoder::reset() {
     mBlockPool.reset();
     mBlockPoolId = UINT64_MAX;
     mInputEverQueued = false;
+    mPeakDelayRate = 0;
     mIntfHelper->resetOutputDelay();
     mState = State::STOPPED;
     return C2_OK;
@@ -250,6 +281,7 @@ c2_status_t OpenC2Decoder::release() {
     mBlockPool.reset();
     mBlockPoolId = UINT64_MAX;
     mInputEverQueued = false;
+    mPeakDelayRate = 0;
     mIntfHelper->resetOutputDelay();
     mListener.reset();
     mState = State::RELEASED;
@@ -264,13 +296,34 @@ c2_status_t OpenC2Decoder::queue_nb(std::list<std::unique_ptr<C2Work>>* const it
     if (std::any_of(items->begin(), items->end(), [](const auto& work) { return !work; })) {
         return C2_BAD_VALUE;
     }
+    if (items->empty()) return C2_OK;
+    bool hasInput = false;
     while (!items->empty()) {
+        const bool wasPaused = mInputPaused;
+        mInputPaused = IsPauseSignal(*items->front());
+        if (wasPaused != mInputPaused) {
+            mDebug.event(*this, mInputPaused ? "pause" : "resume");
+            // CCodec can return Surface slots while pausing input without
+            // another local buffer callback. Retry submitted work promptly
+            // once per transition, then let the ordinary backoff take over.
+            if (mInputPaused && !mInFlightWork.empty() && mBlockPool &&
+                mBlockPool->getAllocatorId() == android::C2PlatformAllocatorStore::BUFFERQUEUE &&
+                mPoolRetry.failures() && !mPoolRetry.isDetached()) {
+                mAllocRetryTimedOut = false;
+                mLastInputQueueTime = std::chrono::steady_clock::now();
+                mPoolRetry.reset();
+            }
+        }
+        hasInput |= !mInputPaused;
         mPendingWork.push_back(std::move(items->front()));
         items->pop_front();
-        mInputEverQueued = true;
     }
-    mAllocRetryTimedOut = false;
-    mLastInputQueueTime = std::chrono::steady_clock::now();
+    if (hasInput) {
+        mInputEverQueued = true;
+        mAllocRetryTimedOut = false;
+        mLastInputQueueTime = std::chrono::steady_clock::now();
+        mPoolRetry.inputQueued(mLastInputQueueTime);
+    }
     notifyWorkerLocked();
     return C2_OK;
 }
@@ -286,6 +339,9 @@ c2_status_t OpenC2Decoder::flush_sm(
     if (mState != State::RUNNING || mWorkerStop) return C2_BAD_STATE;
     if (mHwError) return C2_CORRUPTED;
 
+    ++mPoolEpoch;
+    mOutstandingOutputs = 0;
+    mInputPaused = false;
     mFlushing = true;
     mFlushDoneMask = 0;
 
@@ -320,7 +376,7 @@ c2_status_t OpenC2Decoder::flush_sm(
             return C2_BAD_STATE;
         }
         if (anySlotInDriver()) {
-            ALOGW("[%s] Flush fallback: cycling STREAMOFF/STREAMON to reclaim buffers",
+            OPENC2_WARN("[%s] Flush fallback: cycling STREAMOFF/STREAMON to reclaim buffers",
                   mDesc.c2Name.c_str());
             const bool outputStopped = mV4l2.streamOff(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
             const bool captureStopped = mV4l2.streamOff(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
@@ -386,6 +442,7 @@ c2_status_t OpenC2Decoder::flush_sm(
     mLastRenderTimestampUs = -1;
     mLeadingCorruptDropped = 0;
     mFetchFailedHard = false;
+    mPoolRetry.reset();
     mAllocRetryTimedOut = false;
     mLastInputQueueTime = std::chrono::steady_clock::now();
     mCaptureStash.clear([](native_handle_t* h) {
@@ -415,6 +472,8 @@ c2_status_t OpenC2Decoder::drain_nb(drain_mode_t mode) {
     std::lock_guard<std::mutex> lk(mLock);
     if (mState != State::RUNNING || mWorkerStop) return C2_BAD_STATE;
     if (mHwError) return C2_CORRUPTED;
+    OPENC2_DEBUG("[%s] drain mode=%d pending=%zu inFlight=%zu",
+                 mDesc.c2Name.c_str(), int(mode), mPendingWork.size(), mInFlightWork.size());
     if (mode == DRAIN_COMPONENT_WITH_EOS) {
         auto eosWork = std::make_unique<C2Work>();
         eosWork->input.flags = C2FrameData::FLAG_END_OF_STREAM;
@@ -468,7 +527,7 @@ void OpenC2Decoder::onV4l2OutputDq(const V4l2DqBufEvent& ev) {
 
         if ((wasCsd || inputRejected) && !mFlushing && !mWorkerStop) {
             if (inputRejected) {
-                ALOGW("[%s] Input frame %llu rejected by driver (flags=0x%x)",
+                OPENC2_WARN("[%s] Input frame %llu rejected by driver (flags=0x%x)",
                       mDesc.c2Name.c_str(), static_cast<unsigned long long>(frameIdx), ev.flags);
             }
             if (slotTag != 0) mTagToFrameIndex.erase(slotTag);
@@ -483,6 +542,7 @@ void OpenC2Decoder::onV4l2OutputDq(const V4l2DqBufEvent& ev) {
                 uint32_t outFlags = inputRejected ? C2FrameData::FLAG_DROP_FRAME : 0u;
                 if (wasCsd && (work->input.flags & C2FrameData::FLAG_END_OF_STREAM) != 0) {
                     outFlags |= C2FrameData::FLAG_END_OF_STREAM;
+                    mHasPendingNonEmptyEos = false;
                 }
                 work->worklets.front()->output.flags = static_cast<C2FrameData::flags_t>(outFlags);
                 work->workletsProcessed = 1u;
@@ -511,19 +571,26 @@ void OpenC2Decoder::onV4l2OutputDq(const V4l2DqBufEvent& ev) {
 
 void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
     std::list<std::unique_ptr<C2Work>> doneList;
+    bool captureFailed = false;
     std::shared_ptr<Listener> listener;
 
     {
         std::unique_lock<std::mutex> lk(mLock);
         if (ev.index >= mCaptureSlots.size()) {
             // Explicit error logging on invalid output buffer index.
-            ALOGE("[%s] Invalid capture buffer index=%u (count=%zu)",
+            OPENC2_ERROR("[%s] Invalid capture buffer index=%u (count=%zu)",
                   mDesc.c2Name.c_str(), ev.index, mCaptureSlots.size());
             return;
         }
         auto& slot = mCaptureSlots[ev.index];
         std::shared_ptr<C2GraphicBlock> block = std::move(slot.block);
         native_handle_t* imported = slot.importedHandle;
+        // A driver-owned slot cannot be reclaimed until DQBUF. Retire its
+        // work normally, but never send an old producer slot to a new Surface.
+        const uint64_t poolEpoch = slot.poolEpoch;
+        const bool surfaceBound = slot.surfaceBound;
+        mDebug.dequeue();
+        if (surfaceBound && block) mDebug.block(*this, false, *block, ev.index);
         const int dqFd = slot.dmabufFd;
         const uint64_t dqInode = slot.assignedInode;
         const bool usedStaging = slot.usesStaging;
@@ -534,7 +601,7 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
             slot.inUseByDriver = false;
         }
 
-        if (mFlushing || mWorkerStop || mState != State::RUNNING) {
+        if (mFlushing || mWorkerStop || mHwError || mState != State::RUNNING) {
             slot.inUseByDriver = false;
             recycleExtradataLocked(slot.extradata);
             if (imported) OpenC2Gralloc::Get().freeImportedBuffer(imported);
@@ -712,7 +779,9 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                         bool c2dOk = cfgOk && mDeinterlaceC2d.convertYuv(
                                                   srcFd, srcSize, dstInfo.fd, nullptr, dstInfo.size);
                         lk.lock();
-                        if (mFlushing || mWorkerStop || mState != State::RUNNING) {
+                        if (mFlushing || mWorkerStop || mHwError || mInReconfig ||
+                            mState != State::RUNNING || poolEpoch != mPoolEpoch ||
+                            mRequestedPoolId != mIntfHelper->getOutputPoolId()) {
                             if (ev.index < mCaptureSlots.size()) {
                                 mCaptureSlots[ev.index].inUseByDriver = false;
                             }
@@ -725,7 +794,7 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                             stagingTransferFailed = false;
                             if (isInt) frameInterlaced = false;
                         } else {
-                            ALOGW("[%s] MPEG-2 UBWC->NV12 C2D conversion failed (%ux%u int=%d)",
+                            OPENC2_WARN("[%s] MPEG-2 UBWC->NV12 C2D conversion failed (%ux%u int=%d)",
                                   mDesc.c2Name.c_str(), w, h, isInt ? 1 : 0);
                         }
                     } else if (mCaptureSlots[ev.index].stagingCapture.vaddr) {
@@ -748,7 +817,7 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                             stagingTransferFailed = false;
                             ::munmap(dstVa, dstInfo.size);
                         } else {
-                            ALOGW("[%s] VP8 staging mmap(dstFd=%d, size=%u) failed",
+                            OPENC2_WARN("[%s] VP8 staging mmap(dstFd=%d, size=%u) failed",
                                   mDesc.c2Name.c_str(), dstInfo.fd, dstInfo.size);
                         }
                         stg.syncEnd(/*forWrite=*/false);
@@ -803,10 +872,13 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                     C2Fence fetchFence;
                     fst = pool->fetchGraphicBlock(w, h, fmt, usage, &dstBlock, &fetchFence);
                     if (fst == C2_OK && dstBlock && !fetchFence.ready()) {
-                        fst = fetchFence.wait(50000000LL);
+                        fst = fetchFence.wait(kFenceWaitNs);
                     }
                     lk.lock();
-                    if (mFlushing || mWorkerStop || mState != State::RUNNING) {
+                    if (mFlushing || mWorkerStop || mHwError || mInReconfig ||
+                        mState != State::RUNNING || poolEpoch != mPoolEpoch ||
+                        pool != mBlockPool ||
+                        mRequestedPoolId != mIntfHelper->getOutputPoolId()) {
                         if (origImported) OpenC2Gralloc::Get().freeImportedBuffer(origImported);
                         if (mFlushing) mFlushCv.notify_all();
                         notifyWorkerLocked();
@@ -851,7 +923,9 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                             srcInfo.fd, srcSize, dstInfo.fd, nullptr, dstSize);
                     }
                     lk.lock();
-                    if (mFlushing || mWorkerStop || mState != State::RUNNING) {
+                    if (mFlushing || mWorkerStop || mHwError || mInReconfig ||
+                        mState != State::RUNNING || poolEpoch != mPoolEpoch ||
+                        mRequestedPoolId != mIntfHelper->getOutputPoolId()) {
                         if (dstImported) OpenC2Gralloc::Get().freeImportedBuffer(dstImported);
                         if (origImported) OpenC2Gralloc::Get().freeImportedBuffer(origImported);
                         if (mFlushing) mFlushCv.notify_all();
@@ -869,7 +943,7 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                     if (dstImported) {
                         OpenC2Gralloc::Get().freeImportedBuffer(dstImported);
                     }
-                    ALOGW("[%s] Decoder C2D deinterlace fallback (fst=%d %ux%u); returning raw interlaced frame",
+                    OPENC2_WARN("[%s] Decoder C2D deinterlace fallback (fst=%d %ux%u); returning raw interlaced frame",
                           mDesc.c2Name.c_str(), fst, w, h);
                 }
             }
@@ -880,11 +954,17 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
         }
 
         if (hasData && !stagingTransferFailed && imported) {
+            float renderFps = mIntfHelper->getDecRenderFrameRate();
+            const float maxDispHz = OpenC2ColorUtils::QueryMaxDisplayRefreshRateHz();
+            if (renderFps > 0.0f && maxDispHz > 0.0f && renderFps > maxDispHz) {
+                renderFps = maxDispHz;
+            }
+            const int64_t metaTsUs = ed.hasTimestamp ? ed.timestampUs : ev.timestampUs;
             OpenC2ColorUtils::WriteDecoderGrallocMetadata(
                 imported, resolvedCa,
                 hasEffectiveHdr ? &effectiveHdr : nullptr,
                 ed.hasHdr10Plus ? &ed.hdr10Plus : nullptr,
-                frameInterlaced);
+                frameInterlaced, renderFps, metaTsUs, ev.index);
         }
 
         // If C2D deinterlace produced a separate output block, free its imported handle now;
@@ -906,8 +986,12 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                 origImported = nullptr;
             }
         }
-        // Stash unused non-DPB-referenced graphic block on dropped non-EOS frames.
-        if (isDropped && !usedStaging && block && origImported &&
+        const bool stalePool = poolEpoch != mPoolEpoch ||
+                               mRequestedPoolId != mIntfHelper->getOutputPoolId();
+        // A Surface can change producers without replacing its C2BlockPool.
+        // Return unused BufferQueue slots for a fresh dequeue after migration.
+        if (isDropped && !stalePool && !usedStaging && block && origImported &&
+            !surfaceBound &&
             !isDpbReferencedLocked(dqInode)) {
             CaptureBufferStash::Entry stEntry {};
             stEntry.width = mOutWidth;
@@ -987,6 +1071,13 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
 
                 std::unique_ptr<C2Work> work;
                 if (found) {
+                    for (auto tit = mTagToFrameIndex.begin(); tit != mTagToFrameIndex.end();) {
+                        if (tit->second == matchedKey) {
+                            tit = mTagToFrameIndex.erase(tit);
+                        } else {
+                            ++tit;
+                        }
+                    }
                     auto it = mInFlightWork.find(matchedKey);
                     if (it != mInFlightWork.end()) {
                         work = std::move(it->second);
@@ -1001,7 +1092,7 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                     auto& worklet = work->worklets.front();
                     worklet->output.ordinal = work->input.ordinal;
                     worklet->output.ordinal.timestamp = static_cast<uint64_t>(frameTs);
-                    if (stagingTransferFailed || dropLeadingCorrupt ||
+                    if ((surfaceBound && stalePool) || stagingTransferFailed || dropLeadingCorrupt ||
                         (!isEos && shouldDropForRenderRateLocked(frameTs))) {
                         // Preserve format and color changes for the next frame that is delivered.
                         if (cropChanged) mEmitConfigOnNextFrame = true;
@@ -1023,11 +1114,14 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                     }
                     auto outBuf = C2Buffer::CreateGraphicBuffer(block->share(crop, C2Fence()));
                     if (outBuf) {
-                        auto* weakHolder =
-                            new std::weak_ptr<OpenC2Decoder>(shared_from_this());
-                        if (outBuf->registerOnDestroyNotify(
-                                &OpenC2Decoder::OnOutputBufferDestroyed, weakHolder) != C2_OK) {
-                            delete weakHolder;
+                        if (!stalePool) {
+                            auto* weakHolder = new OutputRelease{shared_from_this(), poolEpoch};
+                            if (outBuf->registerOnDestroyNotify(
+                                    &OpenC2Decoder::OnOutputBufferDestroyed, weakHolder) != C2_OK) {
+                                delete weakHolder;
+                            } else {
+                                ++mOutstandingOutputs;
+                            }
                         }
                         // Attach per-buffer color/dataspace/HDR info so CCodecBufferChannel and
                         // SurfaceFlinger propagate HDR10/HLG/BT.2020 dataspace and metadata.
@@ -1049,7 +1143,15 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                                 std::memcpy(h10pBufInfo->m.value, ed.hdr10Plus.data(), ed.hdr10Plus.size());
                                 outBuf->setInfo(std::move(h10pBufInfo));
                             }
+                            auto hdrDynBufInfo =
+                                C2StreamHdrDynamicMetadataInfo::output::AllocShared(ed.hdr10Plus.size(), 0u);
+                            if (hdrDynBufInfo) {
+                                hdrDynBufInfo->m.type_ = C2Config::HDR_DYNAMIC_METADATA_TYPE_SMPTE_2094_40;
+                                std::memcpy(hdrDynBufInfo->m.data, ed.hdr10Plus.data(), ed.hdr10Plus.size());
+                                outBuf->setInfo(std::move(hdrDynBufInfo));
+                            }
                         }
+                        mDebug.produced(work->input.ordinal.frameIndex.peeku());
                         worklet->output.buffers.push_back(std::move(outBuf));
                     }
 
@@ -1094,6 +1196,13 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                             std::memcpy(h10p->m.value, ed.hdr10Plus.data(), ed.hdr10Plus.size());
                             worklet->output.configUpdate.push_back(std::move(h10p));
                         }
+                        auto hdrDyn = C2StreamHdrDynamicMetadataInfo::output::AllocUnique(
+                            ed.hdr10Plus.size(), 0u);
+                        if (hdrDyn) {
+                            hdrDyn->m.type_ = C2Config::HDR_DYNAMIC_METADATA_TYPE_SMPTE_2094_40;
+                            std::memcpy(hdrDyn->m.data, ed.hdr10Plus.data(), ed.hdr10Plus.size());
+                            worklet->output.configUpdate.push_back(std::move(hdrDyn));
+                        }
                     }
 
                     work->workletsProcessed = 1u;
@@ -1108,7 +1217,7 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
             if (isEos) {
                 const bool wasNoEosDrain = mDrainNoEosActive && !mPendingEosWork;
                 if (!mInFlightOrder.empty()) {
-                    ALOGD("[%s] %s reached (evFlags=0x%x bytes=%u tag1=%u) with %zu in-flight works",
+                    OPENC2_DEBUG("[%s] %s reached (evFlags=0x%x bytes=%u tag1=%u) with %zu in-flight works",
                           mDesc.c2Name.c_str(), wasNoEosDrain ? "Drain(no-EOS)" : "EOS",
                           ev.flags, ev.planes[0].bytesused,
                           ev.planes[0].tag1, mInFlightOrder.size());
@@ -1136,7 +1245,7 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                 mTagToFrameIndex.clear();
 
                 if (wasNoEosDrain) {
-                    mV4l2.sendStartCmd();
+                    captureFailed = !mV4l2.sendStartCmd();
                 } else if (mPendingEosWork) {
                     mHasPendingNonEmptyEos = false;
                     auto eosW = std::move(mPendingEosWork);
@@ -1169,16 +1278,21 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
             }
         }
 
+        // An invisible frame may be the last queued slot. There is no
+        // client buffer release callback for it.
+        mAllocRetryTimedOut = false;
         notifyWorkerLocked();
     }
 
     if (!doneList.empty() && listener) {
         listener->onWorkDone_nb(shared_from_this(), std::move(doneList));
     }
+    if (captureFailed) onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
 }
 
 void OpenC2Decoder::onV4l2PortReconfig(const V4l2ReconfigEvent& ev) {
     std::lock_guard<std::mutex> lk(mLock);
+    mPoolRetry.reset();
     mAllocRetryTimedOut = false;
     mLastInputQueueTime = std::chrono::steady_clock::now();
     if (!ev.insufficient) {
@@ -1208,17 +1322,7 @@ void OpenC2Decoder::onV4l2PortReconfig(const V4l2ReconfigEvent& ev) {
         if (ev.fwMinCount > 0) {
             mCaptureActiveLimit =
                 std::min<uint32_t>(mCaptureBufCount, ev.fwMinCount + kCaptureActiveHeadroom);
-            OutputDelayParams delayParams {};
-            delayParams.minDriverCapBufs = ev.fwMinCount;
-            delayParams.captureActiveLimit = mCaptureActiveLimit;
-            delayParams.width = mOutWidth;
-            delayParams.height = mOutHeight;
-            delayParams.fps = mIntfHelper->getFrameRate();
-            delayParams.isLowLatency = mDesc.isLowLatency || mIntfHelper->getLowLatency();
-            delayParams.isSecure = mDesc.isSecure;
-            delayParams.isThumbnail = mIntfHelper->getThumbnailMode();
-            delayParams.previousDelay = mIntfHelper->getOutputDelay();
-            mIntfHelper->updateOutputDelay(EstimateDecoderOutputDelay(delayParams));
+            updateOutputDelayLocked(ev.fwMinCount);
             mEmitConfigOnNextFrame = true;
         }
         notifyWorkerLocked();
@@ -1231,6 +1335,7 @@ void OpenC2Decoder::onV4l2PortReconfig(const V4l2ReconfigEvent& ev) {
 
 void OpenC2Decoder::onV4l2FlushDone(uint32_t flushFlags) {
     std::lock_guard<std::mutex> lk(mLock);
+    mDebug.event(*this, "flush-done");
     mFlushDoneMask |= flushFlags;
     mFlushCv.notify_all();
     notifyWorkerLocked();
@@ -1238,7 +1343,9 @@ void OpenC2Decoder::onV4l2FlushDone(uint32_t flushFlags) {
 
 void OpenC2Decoder::onV4l2ReleaseBufferRef(int fd, uint32_t /*offset*/) {
     std::lock_guard<std::mutex> lk(mLock);
+    mDebug.referenceReleased();
     releaseDpbRefLocked(fd);
+    mAllocRetryTimedOut = false;
     notifyWorkerLocked();
 }
 
@@ -1255,23 +1362,26 @@ void OpenC2Decoder::onV4l2ReleaseUnqueuedBuf(uint32_t index, int, int64_t) {
             slot.dmabufFd = -1;
             slot.inUseByDriver = false;
             recycleExtradataLocked(slot.extradata);
+            mAllocRetryTimedOut = false;
         }
     }
     notifyWorkerLocked();
 }
 
 void OpenC2Decoder::OnOutputBufferDestroyed(const C2Buffer*, void* arg) {
-    std::unique_ptr<std::weak_ptr<OpenC2Decoder>> weakHolder(
-        static_cast<std::weak_ptr<OpenC2Decoder>*>(arg));
-    if (!weakHolder) return;
-    if (auto self = weakHolder->lock()) {
-        self->onOutputBufferReleased();
+    std::unique_ptr<OutputRelease> release(static_cast<OutputRelease*>(arg));
+    if (!release) return;
+    if (auto self = release->decoder.lock()) {
+        self->onOutputBufferReleased(release->epoch);
     }
 }
 
-void OpenC2Decoder::onOutputBufferReleased() {
+void OpenC2Decoder::onOutputBufferReleased(uint64_t epoch) {
     std::lock_guard<std::mutex> lk(mLock);
-    if (mState != State::RUNNING || mWorkerStop || mHwError) return;
+    if (epoch != mPoolEpoch || mState != State::RUNNING || mWorkerStop || mHwError) return;
+    mDebug.released();
+    if (mOutstandingOutputs) --mOutstandingOutputs;
+    mPoolRetry.released();
     mAllocRetryTimedOut = false;
     mLastInputQueueTime = std::chrono::steady_clock::now();
     notifyWorkerLocked();
@@ -1292,7 +1402,7 @@ void OpenC2Decoder::onV4l2FatalError(uint32_t eventType) {
     {
         std::lock_guard<std::mutex> lk(mLock);
         if (mHwError) return;
-        ALOGE("[%s] Fatal V4L2 error event=0x%x", mDesc.c2Name.c_str(), eventType);
+        OPENC2_ERROR("[%s] Fatal V4L2 error event=0x%x", mDesc.c2Name.c_str(), eventType);
         mHwError = true;
         listener = mListener;
         mFlushCv.notify_all();
@@ -1313,7 +1423,7 @@ void OpenC2Decoder::onV4l2FatalError(uint32_t eventType) {
 uint32_t OpenC2Decoder::selectCaptureV4l2PixFmtLocked(uint32_t bitDepth, uint32_t picStruct) const {
     // Legacy firmware compatibility (configured via system_properties.xml):
     // negotiate PRIMARY NV12_UBWC and use C2D UBWC->NV12 for CPU-read clients.
-    const auto& cfg = OpenC2PlatformConfig::Get();
+    const auto& cfg = OpenC2VendorXML::Get();
     if ((mDesc.codecType == CodecType::MPEG2 && cfg.decMpeg2UbwcOnly()) ||
         (mDesc.codecType == CodecType::VP8 && cfg.decVp8LegacyOnly())) {
         return V4L2_PIX_FMT_NV12_UBWC;
@@ -1344,8 +1454,16 @@ uint32_t OpenC2Decoder::selectCaptureV4l2PixFmtLocked(uint32_t bitDepth, uint32_
     return V4L2_PIX_FMT_NV12_UBWC;
 }
 
-bool OpenC2Decoder::configureCapturePortLocked(uint32_t reqW, uint32_t reqH, uint32_t v4l2PixFmt,
-                                               bool isStart) {
+void OpenC2Decoder::updateOutputDelayLocked(uint32_t minimum) {
+    mPeakDelayRate = std::max({mPeakDelayRate, DecoderDelayRate(mIntfHelper->getFrameRate()),
+                               DecoderDelayRate(mIntfHelper->getOperatingRate())});
+    mSurfaceBudget = EstimateDecoderOutputDelay(
+        {minimum, mOutWidth, mOutHeight, mPeakDelayRate, 1, true,
+         mDesc.isLowLatency || mIntfHelper->getLowLatency(), mIntfHelper->getThumbnailMode()});
+    mIntfHelper->updateOutputDelay(mSurfaceBudget);
+}
+
+bool OpenC2Decoder::configureCapturePortLocked(uint32_t reqW, uint32_t reqH, uint32_t v4l2PixFmt) {
     // Only call S_FMT / REQBUFS when CAPTURE is not streaming.
     if (!mV4l2.streamOff(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) return false;
     // Preserve existing extradata buffers across port reconfig to avoid reallocation churn.
@@ -1362,7 +1480,7 @@ bool OpenC2Decoder::configureCapturePortLocked(uint32_t reqW, uint32_t reqH, uin
     struct v4l2_format capFmt {};
     if (!mV4l2.setFmt(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, reqW, reqH, v4l2PixFmt, &capFmt)) {
         if (v4l2PixFmt != V4L2_PIX_FMT_NV12) {
-            ALOGW("[%s] S_FMT(%s) failed; falling back to linear NV12",
+            OPENC2_WARN("[%s] S_FMT(%s) failed; falling back to linear NV12",
                   mDesc.c2Name.c_str(), V4l2Device::V4l2PixFmtName(v4l2PixFmt));
             v4l2PixFmt = V4L2_PIX_FMT_NV12;
             if (!mV4l2.setFmt(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, reqW, reqH, v4l2PixFmt, &capFmt)) {
@@ -1386,7 +1504,7 @@ bool OpenC2Decoder::configureCapturePortLocked(uint32_t reqW, uint32_t reqH, uin
         (mClientPixFmt == PixFmt::HAL_YCBCR_420_888 ||
          mClientPixFmt == PixFmt::VENUS_NV12 ||
          (mIntfHelper->getOutputUsage() & C2MemoryUsage::CPU_READ) != 0);
-    const auto& cfg = OpenC2PlatformConfig::Get();
+    const auto& cfg = OpenC2VendorXML::Get();
     const bool forceUbwcLinearReadback =
         (mDesc.codecType == CodecType::MPEG2 && cfg.decMpeg2UbwcOnly()) ||
         (mDesc.codecType == CodecType::VP8 && cfg.decVp8LegacyOnly());
@@ -1420,9 +1538,10 @@ bool OpenC2Decoder::configureCapturePortLocked(uint32_t reqW, uint32_t reqH, uin
 
     int32_t minCap = 8;
     mV4l2.getCtrl(V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, &minCap);
+    const uint32_t driverMinimum = minCap > 0 ? static_cast<uint32_t>(minCap) : 8u;
     // Size the V4L2 slot table large enough (>= 32 / minCap + 20, up to 64) so each
     // BufferQueue graphic buffer keeps its own V4L2 slot and extradata buffer while capping
-    // concurrently queued buffers to mCaptureActiveLimit = minCap + 4.
+    // concurrently queued buffers to mCaptureActiveLimit = minCap + kCaptureActiveHeadroom.
     minCap = std::max<int32_t>(4, std::min<int32_t>(static_cast<int32_t>(kMaxCaptureSlots), minCap));
     uint32_t desired = std::min<uint32_t>(
         kMaxCaptureSlots,
@@ -1459,19 +1578,7 @@ bool OpenC2Decoder::configureCapturePortLocked(uint32_t reqW, uint32_t reqH, uin
     mIntfHelper->updateOutputSize(mOutWidth, mOutHeight);
     mIntfHelper->updateOutputCrop(mCropLeft, mCropTop, mCropWidth, mCropHeight);
     mIntfHelper->updateOutputPixelFormat(mOutHalFormat);
-    OutputDelayParams delayParams {};
-    delayParams.minDriverCapBufs = static_cast<uint32_t>(minCap);
-    delayParams.captureActiveLimit = mCaptureActiveLimit;
-    delayParams.width = mOutWidth;
-    delayParams.height = mOutHeight;
-    delayParams.fps = mIntfHelper->getOperatingRate() > 0.0f
-                          ? mIntfHelper->getOperatingRate()
-                          : mIntfHelper->getFrameRate();
-    delayParams.isLowLatency = mIntfHelper->getLowLatency();
-    delayParams.isSecure = mDesc.isSecure;
-    delayParams.isThumbnail = mIntfHelper->getThumbnailMode();
-    delayParams.previousDelay = isStart ? 0u : mIntfHelper->getOutputDelay();
-    mIntfHelper->updateOutputDelay(EstimateDecoderOutputDelay(delayParams));
+    updateOutputDelayLocked(driverMinimum);
     return true;
 }
 
@@ -1558,6 +1665,15 @@ void OpenC2Decoder::unblockDpbStashedInodeLocked(uint64_t inode) {
     if (inode == 0 || isDpbReferencedLocked(inode)) return;
     for (auto stIt = mDpbStashedBlocks.begin(); stIt != mDpbStashedBlocks.end();) {
         if (stIt->inode == inode) {
+            if (mBlockPool && mBlockPool->getAllocatorId() == android::C2PlatformAllocatorStore::BUFFERQUEUE) {
+                OpenC2Gralloc::Get().freeImportedBuffer(stIt->importedHandle);
+                stIt = mDpbStashedBlocks.erase(stIt);
+                // The producer has a returned slot. Retry a fresh dequeue so
+                // the framework can supply the current Surface generation.
+                mPoolRetry.released();
+                mDebug.returnedToSurface();
+                continue;
+            }
             CaptureBufferStash::Entry e {};
             e.width = stIt->width;
             e.height = stIt->height;
@@ -1655,12 +1771,13 @@ bool OpenC2Decoder::shouldDropForRenderRateLocked(int64_t timestampUs) {
 void OpenC2Decoder::applyTimestampReorderLocked() {
     if (!mV4l2.isOpen()) return;
     constexpr uint32_t kTimestampReorderControl = V4L2_CID_MPEG_VIDC_VIDEO_DISABLE_TIMESTAMP_REORDER;
-    const int32_t requestedDisable = mIntfHelper->getDecTimestampReorder() ? 0 : 1;
+    const int32_t requestedDisable =
+            (mDecodeOrderActive || !mIntfHelper->getDecTimestampReorder()) ? 1 : 0;
     if (mLastTimestampReorderDisable < 0) {
         int32_t currentDisable = 0;
         if (mV4l2.getCtrl(kTimestampReorderControl, &currentDisable)) {
             mLastTimestampReorderDisable = currentDisable;
-        } else {
+        } else if (!mDecodeOrderActive) {
             return;
         }
     }
@@ -1704,22 +1821,25 @@ void OpenC2Decoder::applyDynamicControlsLocked() {
 }
 
 bool OpenC2Decoder::initV4l2Locked() {
-    if (!mV4l2.open(/*isDecoder=*/true)) {
+    if (!mV4l2.open(mDesc.kind)) {
         return false;
     }
 
     // 1. Secure mode FIRST (no userspace buffer prefetch).
     if (mDesc.isSecure) {
         if (!mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_SECURE, 1)) {
-            ALOGE("[%s] Failed to enable V4L2_CID_MPEG_VIDC_VIDEO_SECURE", mDesc.c2Name.c_str());
+            OPENC2_ERROR("[%s] Failed to enable V4L2_CID_MPEG_VIDC_VIDEO_SECURE", mDesc.c2Name.c_str());
             return false;
         }
     }
 
-    applyTimestampReorderLocked();
+    // Each new VIDC session starts with its own control defaults.
+    mControlsDirty = false;
+    mDecodeOrderActive = false;
+    mLastTimestampReorderDisable = -1;
 
     // 2. Conceal colors from system_properties.xml
-    const auto& cfg = OpenC2PlatformConfig::Get();
+    const auto& cfg = OpenC2VendorXML::Get();
     mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_CONCEAL_COLOR_8BIT, cfg.decConcealColor8Bit());
     mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_CONCEAL_COLOR_10BIT, cfg.decConcealColor10Bit());
 
@@ -1730,37 +1850,29 @@ bool OpenC2Decoder::initV4l2Locked() {
     }
 
     // 4. Low-latency, thumbnail/sync-frame-only mode, picture order, priority, operating rate, framerate
-    const HardwareCaps hwCaps = ProbeHardwareCaps(/*isDecoder=*/true, mDesc.codecType, mDesc.isSecure);
+    const HardwareCaps hwCaps = ProbeHardwareCaps(mDesc.kind, mDesc.codecType, mDesc.isSecure);
     mHasOperatingRateCtrl = hwCaps.hasOperatingRate;
     mHasLowLatencyHintCtrl = hwCaps.hasLowLatencyHint;
     const bool thumbMode = mIntfHelper->getThumbnailMode();
     const bool decodeOrder = thumbMode || mIntfHelper->getDecodeOrder();
-    mLastLowLatency = mIntfHelper->getLowLatency();
-    if (mLastLowLatency) {
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_LOWLATENCY_MODE, V4L2_MPEG_MSM_VIDC_ENABLE);
-        if (hwCaps.hasLowLatencyHint) {
-            mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_LOWLATENCY_HINT, V4L2_MPEG_MSM_VIDC_ENABLE);
-        }
+    mLastLowLatency = mIntfHelper->getLowLatency() &&
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_LOWLATENCY_MODE, V4L2_MPEG_MSM_VIDC_ENABLE);
+    if (mLastLowLatency && mHasLowLatencyHintCtrl) {
+        mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_LOWLATENCY_HINT, V4L2_MPEG_MSM_VIDC_ENABLE);
     }
-    if (decodeOrder) {
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_DECODE_ORDER, V4L2_MPEG_MSM_VIDC_ENABLE);
-        // Disable timestamp reordering in decode-order mode so PTS stays paired with decode order.
-        if (mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_DISABLE_TIMESTAMP_REORDER, 1)) {
-            mLastTimestampReorderDisable = 1;
-        }
-    }
+    mDecodeOrderActive = decodeOrder &&
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_DECODE_ORDER, V4L2_MPEG_MSM_VIDC_ENABLE);
+    applyTimestampReorderLocked();
     if (thumbMode) {
         mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_SYNC_FRAME_DECODE, V4L2_MPEG_MSM_VIDC_ENABLE);
     }
     // Codec2 real-time priority: < 0 is realtime (V4L2 0), >= 0 is non-realtime (V4L2 1).
-    mLastV4l2Priority = (mIntfHelper->getPriority() < 0) ? 0 : 1;
-    mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_PRIORITY, mLastV4l2Priority);
-    mLastOperatingRate = mIntfHelper->getOperatingRate();
-    if (hwCaps.hasOperatingRate) {
-        mV4l2.setOperatingRate(mLastOperatingRate);
-    }
-    mLastFrameRate = mIntfHelper->getFrameRate();
-    mV4l2.setFrameRate(mLastFrameRate);
+    const int32_t priority = mIntfHelper->getPriority() < 0 ? 0 : 1;
+    mLastV4l2Priority = mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_PRIORITY, priority) ? priority : -1;
+    const float opRate = mIntfHelper->getOperatingRate();
+    mLastOperatingRate = mHasOperatingRateCtrl && mV4l2.setOperatingRate(opRate) ? opRate : 0.0f;
+    const float fps = mIntfHelper->getFrameRate();
+    mLastFrameRate = mV4l2.setFrameRate(fps) ? fps : 0.0f;
 
     // 5. Configure compressed OUTPUT_MPLANE (input)
     // Pass V4L2_CID_MPEG_VIDC_VIDEO_BUFFER_SIZE_LIMIT when supported by msm_vidc
@@ -1778,8 +1890,11 @@ bool OpenC2Decoder::initV4l2Locked() {
     if (!mV4l2.setFmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, initW, initH, codecFourcc, &outFmt)) {
         return false;
     }
-    mV4l2.getFmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, &outFmt);
-    mInputBufSize = std::max<uint32_t>(4096u, outFmt.fmt.pix_mp.plane_fmt[0].sizeimage);
+    if (!mV4l2.getFmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, &outFmt) ||
+        outFmt.fmt.pix_mp.plane_fmt[0].sizeimage == 0) {
+        return false;
+    }
+    mInputBufSize = std::max(kMinInputBufferBytes, outFmt.fmt.pix_mp.plane_fmt[0].sizeimage);
     mIntfHelper->updateInputMaxBufSize(mInputBufSize);
 
     int32_t minOut = static_cast<int32_t>(kDefaultInputSlots);
@@ -1797,7 +1912,7 @@ bool OpenC2Decoder::initV4l2Locked() {
     // 6. Configure raw CAPTURE_MPLANE (output)
     uint32_t initCapFmt = selectCaptureV4l2PixFmtLocked(
         MSM_VIDC_BIT_DEPTH_8, MSM_VIDC_PIC_STRUCT_PROGRESSIVE);
-    if (!configureCapturePortLocked(initW, initH, initCapFmt, /*isStart=*/true)) {
+    if (!configureCapturePortLocked(initW, initH, initCapFmt)) {
         return false;
     }
 
@@ -1868,7 +1983,7 @@ bool OpenC2Decoder::handlePortReconfig() {
     mReconfigPending = false;
     const V4l2ReconfigEvent re = mPendingReconfig;
 
-    ALOGD("[%s] Handling port reconfig: %ux%u bitDepth=%u picStruct=%u",
+    OPENC2_DEBUG("[%s] Handling port reconfig: %ux%u bitDepth=%u picStruct=%u",
           mDesc.c2Name.c_str(), re.width, re.height, re.bitDepth, re.picStruct);
 
     bool anyCapBusy = false;
@@ -1926,7 +2041,7 @@ bool OpenC2Decoder::handlePortReconfig() {
         mEmitConfigOnNextFrame = true;
         mEmitColorOnNextFrame = true;
         mFetchFailedHard = false;
-        ALOGI("[%s] Port reconfig complete: %ux%u crop=(%u,%u %ux%u) v4l2Fmt=%s(0x%x) halFmt=%s(0x%x) count=%u activeLimit=%u delay=%u",
+        OPENC2_INFO("[%s] Port reconfig complete: %ux%u crop=(%u,%u %ux%u) v4l2Fmt=%s(0x%x) halFmt=%s(0x%x) count=%u activeLimit=%u delay=%u",
               mDesc.c2Name.c_str(), mOutWidth, mOutHeight,
               mCropLeft, mCropTop, mCropWidth, mCropHeight,
               V4l2Device::V4l2PixFmtName(mOutV4l2Fmt), mOutV4l2Fmt,
@@ -1945,8 +2060,13 @@ bool OpenC2Decoder::ensureBlockPoolLocked() {
     // Re-check C2PortBlockPoolsTuning::output because CCodecBufferChannel::start() configures
     // C2BufferQueueBlockPool after component->start() and setOutputSurface() may switch pool IDs.
     const C2BlockPool::local_id_t poolId = mIntfHelper->getOutputPoolId();
-    if (mBlockPool && mBlockPoolId == poolId) {
+    if (mBlockPool && mRequestedPoolId == poolId) {
         return true;
+    }
+    if (poolId != mRequestedPoolId) {
+        ++mPoolEpoch;
+        mOutstandingOutputs = 0;
+        mRequestedPoolId = poolId;
     }
     std::shared_ptr<C2BlockPool> newPool;
     c2_status_t st = android::GetCodec2BlockPool(poolId, shared_from_this(), &newPool);
@@ -1954,7 +2074,7 @@ bool OpenC2Decoder::ensureBlockPoolLocked() {
     if (st != C2_OK || !newPool) {
         if (poolId != C2BlockPool::BASIC_GRAPHIC && poolId != 0) {
             if (mBlockPoolId != UINT64_MAX) {
-                ALOGW("[%s] Failed to switch output C2BlockPool (prev=%llu requested=%llu st=%d); clearing stale pool",
+                OPENC2_WARN("[%s] Failed to switch output C2BlockPool (prev=%llu requested=%llu st=%d); clearing stale pool",
                       mDesc.c2Name.c_str(),
                       static_cast<unsigned long long>(mBlockPoolId),
                       static_cast<unsigned long long>(poolId), st);
@@ -1981,10 +2101,11 @@ bool OpenC2Decoder::ensureBlockPoolLocked() {
         });
         clearDpbStashedBlocksLocked();
     }
+    mPoolRetry.reset();
     mBlockPool = std::move(newPool);
     mBlockPoolId = resolvedId;
     mFetchFailedHard = false;
-    ALOGD("[%s] Bound output C2BlockPool id=%llu (requested=%llu)",
+    OPENC2_DEBUG("[%s] Bound output C2BlockPool id=%llu (requested=%llu)",
           mDesc.c2Name.c_str(),
           static_cast<unsigned long long>(mBlockPoolId),
           static_cast<unsigned long long>(poolId));
@@ -1993,6 +2114,7 @@ bool OpenC2Decoder::ensureBlockPoolLocked() {
 
 void OpenC2Decoder::workerLoop() {
     ::prctl(PR_SET_NAME, reinterpret_cast<unsigned long>("C2V4l2DecWork"), 0, 0, 0);
+    OpenC2PerfController::setThreadBoost(true);
 
     while (true) {
         bool doReconfig = false;
@@ -2003,40 +2125,54 @@ void OpenC2Decoder::workerLoop() {
                 doReconfig = true;
             } else if (!mFlushing && !mInReconfig) {
                 const uint64_t epochBefore = mWake.snapshotLocked();
+                if (mControlsDirty) {
+                    mControlsDirty = false;
+                    applyDynamicControlsLocked();
+                }
                 // Feed compressed inputs FIRST so CSD / seek keyframes reach Venus with 0ms delay
                 // even if BufferQueue is momentarily full during UI scroll/pause/seek.
                 pumpOutputLocked(lk);
+                if (mHwError || mWorkerStop) break;
                 const c2_status_t capSt = pumpCaptureLocked(lk);
                 float fps = mIntfHelper->getOperatingRate();
                 if (fps <= 0.0f) fps = mIntfHelper->getFrameRate();
                 int retryMs = -1;
                 if (!mEosReached && mInputEverQueued && !mAllocRetryTimedOut) {
-                    if (capSt == C2_BLOCKING || capSt == C2_TIMED_OUT) {
-                        const auto idleInputMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    constexpr int kRecoveryPollMs = 250;
+                    constexpr int kIdleTimeoutMs = 1000;
+                    constexpr int kDetachedTimeoutMs = 1500;
+                    const bool hasWork = !mPendingWork.empty() || !mInFlightWork.empty() ||
+                            mPendingEosWork || mHasPendingNonEmptyEos || mDrainNoEosActive;
+                    const auto idleMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - mLastInputQueueTime).count();
-                        constexpr int64_t kMaxAllocRetryIdleInputMs = 1000;
-                        if (idleInputMs >= kMaxAllocRetryIdleInputMs) {
-                            mAllocRetryTimedOut = true;
-                            retryMs = -1;
+                    const bool blocked = capSt == C2_BLOCKING || capSt == C2_TIMED_OUT;
+                    if (capSt != C2_OK && idleMs >= (blocked ? kIdleTimeoutMs : kDetachedTimeoutMs)) {
+                        // A pause marker stops new input, but the client can still
+                        // return Surface slots needed by already submitted frames.
+                        // That return need not trigger another C2Buffer callback.
+                        const bool waitingForSurface = (blocked || mPoolRetry.isDetached()) &&
+                                !mInFlightWork.empty() && mBlockPool &&
+                                mBlockPool->getAllocatorId() ==
+                                        android::C2PlatformAllocatorStore::BUFFERQUEUE;
+                        if (waitingForSurface ||
+                            (hasWork && !mInputPaused && (blocked || mPoolRetry.isDetached()))) {
+                            retryMs = kRecoveryPollMs;
                         } else {
-                            retryMs = ComputeOutputAllocRetryDelayMs(capSt, fps, mOutWidth, mOutHeight);
-                        }
-                    } else if (capSt != C2_OK) {
-                        const bool hasWork = !mPendingWork.empty() || !mInFlightWork.empty();
-                        const auto idleInputMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - mLastInputQueueTime).count();
-                        if (hasWork && idleInputMs < 1500) {
-                            // Brief recovery poll when a surface is temporarily detached (null
-                            // producer) during setOutputSurface() while inputs are already queued.
-                            retryMs = 100;
-                        } else {
-                            // Frozen process or idle detached surface: stop polling until
-                            // buffer release, queue_nb(), flush_sm(), config_vb(), or reconfig.
+                            mPoolRetry.reset();
                             mAllocRetryTimedOut = true;
-                            retryMs = -1;
                         }
+                    } else if (blocked) {
+                        // Preserve the absolute deadline across unrelated input wakes.
+                        retryMs = mPoolRetry.failures()
+                                ? std::max(1, mPoolRetry.remainingMs(CapturePoolRetry::Clock::now()))
+                                : ComputeOutputAllocRetryDelayMs(capSt, fps, mOutWidth, mOutHeight);
+                    } else if (capSt != C2_OK && hasWork) {
+                        retryMs = mPoolRetry.isDetached()
+                                ? std::max(1, mPoolRetry.remainingMs(CapturePoolRetry::Clock::now()))
+                                : 100;
                     }
                 }
+                mDebug.sample(*this, capSt, retryMs);
                 mWake.waitLocked(lk, epochBefore, retryMs, [&]() {
                     return mWorkerStop || mHwError || mReconfigPending;
                 });
@@ -2049,7 +2185,7 @@ void OpenC2Decoder::workerLoop() {
         }
         if (doReconfig) {
             if (!handlePortReconfig()) {
-                ALOGE("[%s] Port reconfiguration failed", mDesc.c2Name.c_str());
+                OPENC2_ERROR("[%s] Port reconfiguration failed", mDesc.c2Name.c_str());
                 std::shared_ptr<Listener> listener;
                 {
                     std::lock_guard<std::mutex> lk(mLock);
@@ -2075,9 +2211,10 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
         !mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) {
         return C2_OK;
     }
-    if (mAllocRetryTimedOut) {
+    if (mAllocRetryTimedOut && mRequestedPoolId == mIntfHelper->getOutputPoolId()) {
         return C2_OK;
     }
+    mAllocRetryTimedOut = false;
     if (!ensureBlockPoolLocked()) return C2_BAD_STATE;
 
     auto countBusySlots = [&]() -> uint32_t {
@@ -2100,8 +2237,8 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
         mIntfHelper->updateOutputPixelFormat(mOutHalFormat);
         mEmitConfigOnNextFrame = true;
     } else if (!mDesc.isSecure &&
-               ((mDesc.codecType == CodecType::MPEG2 && OpenC2PlatformConfig::Get().decMpeg2UbwcOnly()) ||
-                (mDesc.codecType == CodecType::VP8 && OpenC2PlatformConfig::Get().decVp8LegacyOnly())) &&
+               ((mDesc.codecType == CodecType::MPEG2 && OpenC2VendorXML::Get().decMpeg2UbwcOnly()) ||
+                (mDesc.codecType == CodecType::VP8 && OpenC2VendorXML::Get().decVp8LegacyOnly())) &&
                mOutV4l2Fmt == V4L2_PIX_FMT_NV12_UBWC && !mMpeg2UbwcToLinear &&
                (mIntfHelper->getOutputUsage() & C2MemoryUsage::CPU_READ) != 0 &&
                countBusySlots() == 0) {
@@ -2126,19 +2263,25 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
     }
     const C2MemoryUsage usage(usageBits);
 
-    // Cap concurrently queued buffers to mCaptureActiveLimit while keeping the larger V4L2
-    // slot table so each dmabuf inode stays paired with a fixed CaptureSlot.
+    // A Surface block remains in use across DQBUF until its C2Buffer is
+    // destroyed. Count stashed blocks once, not firmware-only DPB references.
+    const bool surface = mBlockPool->getAllocatorId() == android::C2PlatformAllocatorStore::BUFFERQUEUE;
     const uint32_t activeLimit = std::min<uint32_t>(
-        mCaptureActiveLimit, static_cast<uint32_t>(mCaptureSlots.size()));
-    uint32_t curBusy = countBusySlots();
-    if (curBusy >= activeLimit) return C2_OK;
-    const uint32_t maxAttempts = activeLimit - curBusy;
+            surface ? mSurfaceBudget : mCaptureActiveLimit, mCaptureSlots.size());
+    auto deficit = [&]() -> size_t {
+        size_t used = countBusySlots();
+        if (surface) used += mOutstandingOutputs + mDpbStashedBlocks.size();
+        return used < activeLimit ? activeLimit - used : 0;
+    };
+    const size_t maxAttempts = deficit();
     uint32_t queued = 0;
     uint32_t dupRetries = 0;
     while (queued < maxAttempts) {
         if (mWorkerStop || mFlushing || mEosReached || mReconfigPending || mInReconfig) return C2_OK;
-        if (countBusySlots() >= activeLimit) return C2_OK;
+        if (!deficit()) return C2_OK;
 
+        // Keep the negotiated extent for crops and stash matching.
+        // Gralloc supplies the backing pitch and slice height.
         uint32_t w = mOutWidth;
         uint32_t h = mOutHeight;
         uint32_t fmt = mOutHalFormat;
@@ -2168,6 +2311,11 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
                 imported = nullptr;
             }
             block.reset();
+            if (mPoolRetry.remainingMs(CapturePoolRetry::Clock::now()) > 0) {
+                return mPoolRetry.isDetached() ? C2_BAD_STATE : C2_BLOCKING;
+            }
+            const auto generation = mPoolRetry.generation();
+            const uint64_t poolEpoch = mPoolEpoch;
             const C2BlockPool::local_id_t boundPoolId = mBlockPoolId;
             lk.unlock();
             C2Fence fetchFence;
@@ -2179,7 +2327,6 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
             bool fenceWaited = false;
             if (fetchSt == C2_OK && block && !fetchFence.ready()) {
                 fenceWaited = true;
-                constexpr c2_nsecs_t kFenceWaitNs = 50000000LL;  // 50ms defensive wait
                 fenceSt = fetchFence.wait(kFenceWaitNs);
             }
             const c2_status_t st = (fetchSt != C2_OK) ? fetchSt : fenceSt;
@@ -2189,6 +2336,15 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
                 mCaptureSlots.empty()) {
                 return C2_OK;
             }
+            if (poolEpoch != mPoolEpoch || pool != mBlockPool ||
+                mRequestedPoolId != mIntfHelper->getOutputPoolId()) {
+                return C2_BLOCKING;
+            }
+            mDebug.fetched(fetchSt, fenceSt);
+            // The firmware minimum or output ownership may change while fetching.
+            if (surface && (!deficit() || activeLimit != std::min<size_t>(mSurfaceBudget, mCaptureSlots.size()))) {
+                return C2_BLOCKING;
+            }
             if (st != C2_OK || !block) {
                 if (st == C2_DUPLICATE) {
                     if (++dupRetries > activeLimit) {
@@ -2197,15 +2353,19 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
                     continue;  // Retry output-buffer fetch when the pool returns C2_DUPLICATE
                 }
                 if (st == C2_BLOCKING || st == C2_TIMED_OUT) {
+                    const bool pending = !mPendingWork.empty() || !mInFlightWork.empty();
+                    mPoolRetry.blocked(CapturePoolRetry::Clock::now(), generation, pending,
+                                       mLastInputQueueTime);
                     return C2_BLOCKING;
                 }
+                mPoolRetry.detached(CapturePoolRetry::Clock::now(), generation);
                 // Drop stashed blocks belonging to a detached/abandoned Surface producer.
                 mCaptureStash.clear([](native_handle_t* h) {
                     OpenC2Gralloc::Get().freeImportedBuffer(h);
                 });
                 clearDpbStashedBlocksLocked();
                 if (!mFetchFailedHard) {
-                    ALOGW("[%s] Graphic output-buf allocation failed (phase=%s st=%d pool=%llu reqPool=%llu %ux%u fmt=%s(0x%x) usage=0x%llx busy=%u/%u delay=%u)",
+                    OPENC2_WARN("[%s] Graphic output-buf allocation failed (phase=%s st=%d pool=%llu reqPool=%llu %ux%u fmt=%s(0x%x) usage=0x%llx busy=%u/%u delay=%u)",
                           mDesc.c2Name.c_str(),
                           (fetchSt != C2_OK) ? "fetch" : (fenceWaited ? "fence" : "null"),
                           st,
@@ -2219,11 +2379,14 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
                 }
                 return (st != C2_OK) ? st : C2_CORRUPTED;
             }
+            if (mPoolRetry.failures() || mPoolRetry.isDetached()) {
+                mPoolRetry.reset();
+            }
             mFetchFailedHard = false;
 
             imported = OpenC2Gralloc::Get().importGraphicHandle(block->handle(), &ginfo);
             if (!imported) {
-                ALOGE("[%s] Failed to import output graphic block", mDesc.c2Name.c_str());
+                OPENC2_ERROR("[%s] Failed to import output graphic block", mDesc.c2Name.c_str());
                 return C2_CORRUPTED;
             }
             ino = GetDmabufInode(ginfo.fd);
@@ -2292,25 +2455,38 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
         }
 
         auto& slot = mCaptureSlots[chosenIdx];
+        if (mCapturePlane0Size > UINT32_MAX - kVp8CaptureGuardBytes) {
+            OpenC2Gralloc::Get().freeImportedBuffer(imported);
+            return C2_BAD_VALUE;
+        }
+        const uint32_t guardedSize = mCapturePlane0Size + kVp8CaptureGuardBytes;
         const bool needsVp8Guard =
-            OpenC2PlatformConfig::Get().decVp8LegacyOnly() &&
+            OpenC2VendorXML::Get().decVp8LegacyOnly() &&
             !mDesc.isSecure && !mMpeg2UbwcToLinear &&
             mDesc.codecType == CodecType::VP8 && mOutV4l2Fmt == V4L2_PIX_FMT_NV12 &&
-            ginfo.size < (mCapturePlane0Size + 4096u);
+            ginfo.size < guardedSize;
         const bool useStaging = mMpeg2UbwcToLinear || needsVp8Guard;
 
+        // The capture queue cannot describe an offset within a graphic handle.
+        // Staging buffers have their own size and start at offset zero.
+        if (ginfo.offset || (!useStaging && ginfo.size < mCapturePlane0Size)) {
+            OPENC2_ERROR("Invalid capture storage offset=%u size=%u required=%u",
+                  ginfo.offset, ginfo.size, mCapturePlane0Size);
+            OpenC2Gralloc::Get().freeImportedBuffer(imported);
+            return C2_BAD_VALUE;
+        }
         int qFd = ginfo.fd;
         uint32_t qSize = ginfo.size;
         if (useStaging) {
             const uint32_t reqStageSize =
-                mMpeg2UbwcToLinear ? mCapturePlane0Size : (mCapturePlane0Size + 4096u);
+                mMpeg2UbwcToLinear ? mCapturePlane0Size : guardedSize;
             const bool needCpuMap = !mMpeg2UbwcToLinear;
             if (!slot.stagingCapture.valid() || slot.stagingCapture.size < reqStageSize ||
                 (needCpuMap && !slot.stagingCapture.vaddr)) {
                 slot.stagingCapture.reset();
                 if (!slot.stagingCapture.alloc(reqStageSize, /*cached=*/needCpuMap,
                                                /*mapCpu=*/needCpuMap)) {
-                    ALOGE("[%s] Failed to alloc staging capture buffer (%u bytes)",
+                    OPENC2_ERROR("[%s] Failed to alloc staging capture buffer (%u bytes)",
                           mDesc.c2Name.c_str(), reqStageSize);
                     OpenC2Gralloc::Get().freeImportedBuffer(imported);
                     return C2_NO_MEMORY;
@@ -2338,7 +2514,7 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
                 if (!slot.extradata.valid()) {
                     if (!mExtradataSize ||
                         !slot.extradata.alloc(mExtradataSize, /*cached=*/true, /*mapCpu=*/true)) {
-                        ALOGE("[%s] Extradata allocation failed on capture slot %u",
+                        OPENC2_ERROR("[%s] Extradata allocation failed on capture slot %u",
                               mDesc.c2Name.c_str(), chosenIdx);
                         OpenC2Gralloc::Get().freeImportedBuffer(imported);
                         return C2_NO_MEMORY;
@@ -2347,6 +2523,9 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
             }
         }
 
+        if (surface) mDebug.block(*this, true, *block, chosenIdx);
+        slot.poolEpoch = mPoolEpoch;
+        slot.surfaceBound = pool->getAllocatorId() == android::C2PlatformAllocatorStore::BUFFERQUEUE;
         slot.block = std::move(block);
         slot.importedHandle = imported;
         slot.dmabufFd = qFd;
@@ -2373,9 +2552,11 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
 }
 
 void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
+    if (mHwError || mDrainNoEosActive) return;
     if (!mV4l2.isOpen() || mReconfigPending || mInReconfig || mFlushing || mWorkerStop) return;
 
-    while (!mPendingWork.empty() && !mReconfigPending && !mInReconfig && !mFlushing && !mWorkerStop) {
+    while (!mPendingWork.empty() && !mReconfigPending && !mInReconfig &&
+           !mFlushing && !mWorkerStop && !mHwError && !mDrainNoEosActive) {
         uint32_t freeIdx = UINT32_MAX;
         for (uint32_t i = 0; i < mOutputSlots.size(); ++i) {
             if (!mOutputSlots[i].inUseByDriver) {
@@ -2383,7 +2564,7 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
                 break;
             }
         }
-        if (freeIdx == UINT32_MAX) return;
+        if (freeIdx == UINT32_MAX && !IsPauseSignal(*mPendingWork.front())) return;
 
         auto work = std::move(mPendingWork.front());
         mPendingWork.pop_front();
@@ -2416,7 +2597,7 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
             if (!linearBlocks.empty()) {
                 if (!OpenC2Gralloc::extractLinearDmabuf(
                         linearBlocks.front(), &dmabufFd, &offset, &size, &allocSize)) {
-                    ALOGE("[%s] Failed to extract linear dmabuf fd", mDesc.c2Name.c_str());
+                    OPENC2_ERROR("[%s] Failed to extract linear dmabuf fd", mDesc.c2Name.c_str());
                     if (work->worklets.empty()) work->worklets.emplace_back(new C2Worklet());
                     work->worklets.front()->output.ordinal = work->input.ordinal;
                     work->workletsProcessed = 1u;
@@ -2438,7 +2619,13 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
             if (isEos) {
                 const bool canStopHw = mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
                 mPendingEosWork = std::move(work);
-                if (!canStopHw || !mV4l2.sendStopCmd()) {
+                if (canStopHw && !mV4l2.sendStopCmd()) {
+                    lk.unlock();
+                    onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
+                    lk.lock();
+                    return;
+                }
+                if (!canStopHw) {
                     auto eosW = std::move(mPendingEosWork);
                     if (eosW && mListener) {
                         if (eosW->worklets.empty()) eosW->worklets.emplace_back(new C2Worklet());
@@ -2458,7 +2645,7 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
                 if (work->worklets.empty()) work->worklets.emplace_back(new C2Worklet());
                 work->worklets.front()->output.ordinal = work->input.ordinal;
                 work->workletsProcessed = 1u;
-                work->result = C2_OK;
+                work->result = IsPauseSignal(*work) ? C2_OMITTED : C2_OK;
                 auto listener = mListener;
                 std::list<std::unique_ptr<C2Work>> done;
                 done.push_back(std::move(work));
@@ -2590,6 +2777,7 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
             qOk = mV4l2.streamOn(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
         }
 
+        if (qOk) mDebug.input();
         if (!qOk) {
             mTagToFrameIndex.erase(tag1);
             std::unique_ptr<C2Work> failedWork;
@@ -2623,12 +2811,16 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
 
     if (mPendingWork.empty() && mDrainNoEosPending && !mFlushing && !mWorkerStop &&
         !mReconfigPending && !mInReconfig) {
-        mDrainNoEosPending = false;
         if (!mInFlightWork.empty() && mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) {
-            if (mV4l2.sendStopCmd()) {
-                mDrainNoEosActive = true;
+            if (!mV4l2.sendStopCmd()) {
+                lk.unlock();
+                onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
+                lk.lock();
+                return;
             }
+            mDrainNoEosActive = true;
         }
+        mDrainNoEosPending = false;
     }
 }
 

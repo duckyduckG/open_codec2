@@ -9,6 +9,8 @@
 
 #pragma once
 
+// Expose the registered codecs and create their components and parameter interfaces.
+
 #include <C2Component.h>
 #include <util/C2InterfaceHelper.h>
 
@@ -16,6 +18,8 @@
 #include <memory>
 #include <mutex>
 #include <vector>
+
+#include "OpenC2Debug.h"
 
 namespace openc2 {
 

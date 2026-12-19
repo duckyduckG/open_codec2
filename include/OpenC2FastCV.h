@@ -9,12 +9,13 @@
 
 #pragma once
 
+// Flip linear NV12 or NV21 on the CPU while keeping chroma pairs together.
+
 #include <cstddef>
 #include <cstdint>
 
 namespace openc2 {
 
-// CPU fallback helpers for horizontal and vertical linear NV12/NV21 plane flipping.
 class OpenC2FastCV {
 public:
     enum class FlipDir : uint32_t {
@@ -27,7 +28,8 @@ public:
     // Flip a linear NV12/NV21 frame from src to dst.
     // srcY/dstY: start of Y plane (stride bytes per row, scanlines rows before UV plane).
     // width/height: active frame dimensions (even).
-    // Returns false on invalid arguments or insufficient buffer size.
+    // The caller supplies disjoint allocations large enough for both planes.
+    // Returns false for invalid pointers, dimensions, pitches or directions.
     static bool FlipNv12(const uint8_t* srcY, uint32_t srcStride, uint32_t srcScanlines,
                          uint8_t* dstY, uint32_t dstStride, uint32_t dstScanlines,
                          uint32_t width, uint32_t height, FlipDir dir);

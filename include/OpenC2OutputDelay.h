@@ -9,8 +9,10 @@
 
 #pragma once
 
-#include <algorithm>
-#include <cstdint>
+// Track decoder output delay and retain graphic blocks for reuse.
+
+#include "OpenC2DelayEstimator.h"
+
 #include <deque>
 #include <memory>
 
@@ -18,38 +20,6 @@
 #include <cutils/native_handle.h>
 
 namespace openc2 {
-
-// Computes the monotonic C2PortActualDelayTuning::output value from Venus's
-// V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, resolution, frame rate, and session mode.
-struct OutputDelayParams {
-    uint32_t minDriverCapBufs = 8;
-    uint32_t captureActiveLimit = 12;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    float fps = 30.0f;
-    bool isLowLatency = false;
-    bool isSecure = false;
-    bool isThumbnail = false;
-    uint32_t previousDelay = 0;
-};
-
-inline uint32_t EstimateDecoderOutputDelay(const OutputDelayParams& p) {
-    if (p.isThumbnail) {
-        const uint32_t thumb = std::clamp<uint32_t>(p.minDriverCapBufs, 4u, 24u);
-        return std::max<uint32_t>(p.previousDelay, thumb);
-    }
-    const uint32_t minReported = p.isLowLatency ? 4u : (p.isSecure ? 10u : 10u);
-    const uint64_t pixels = static_cast<uint64_t>(p.width) * static_cast<uint64_t>(p.height);
-    const bool isHighThroughput = (pixels >= (3840ull * 2160ull)) && (p.fps >= 50.0f);
-    const uint32_t extraHeadroom = p.isLowLatency ? 0u : (isHighThroughput ? 2u : 1u);
-    uint32_t target = std::clamp<uint32_t>(
-        std::max<uint32_t>(minReported, p.captureActiveLimit + extraHeadroom), 4u, 24u);
-    if (pixels > (4096ull * 2304ull) && target > 8u) {
-        // Above 4K (e.g. 8K), trim 4 buffers to avoid BufferQueue OOM.
-        target -= 4u;
-    }
-    return std::max<uint32_t>(p.previousDelay, target);
-}
 
 // Lightweight BufferStash for decoder CAPTURE graphic blocks:
 // Retains fetched-but-not-yet-queued blocks when V4L2 slots are momentarily saturated

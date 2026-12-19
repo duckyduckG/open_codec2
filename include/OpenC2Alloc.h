@@ -9,7 +9,11 @@
 
 #pragma once
 
+// Manage DMA-BUF lifetime, CPU mappings and cache synchronization for codec buffers.
+
 #include <cstddef>
+
+#include "OpenC2Debug.h"
 
 namespace openc2 {
 
@@ -29,6 +33,11 @@ struct OpenC2Alloc {
     OpenC2Alloc& operator=(OpenC2Alloc&& other) noexcept;
 
     bool alloc(size_t bytes, bool cached = true, bool mapCpu = true);
+    // Bracket CPU reads/writes of imported DMA-BUFs without taking ownership.
+    static bool beginRead(int fd);
+    static bool endRead(int fd);
+    static bool beginWrite(int fd);
+    static bool endWrite(int fd);
     void syncStart(bool forWrite) const;
     void syncEnd(bool forWrite) const;
     void reset();

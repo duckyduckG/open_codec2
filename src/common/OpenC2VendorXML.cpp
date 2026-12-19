@@ -7,11 +7,12 @@
  * See LICENSE for the full license text.
  */
 
-#define LOG_TAG "OpenC2PlatformConfig"
+// Read vendor XML settings that control codec behavior.
 
-#include "OpenC2PlatformConfig.h"
+#define LOG_TAG "OpenC2VendorXML"
 
-#include <log/log.h>
+#include "OpenC2VendorXML.h"
+
 
 #include <cctype>
 #include <cstdlib>
@@ -43,32 +44,32 @@ static std::string ExtractAttr(const std::string& tag, const std::string& key) {
 
 }  // namespace
 
-const OpenC2PlatformConfig& OpenC2PlatformConfig::Get() {
-    static OpenC2PlatformConfig sInstance;
+const OpenC2VendorXML& OpenC2VendorXML::Get() {
+    static OpenC2VendorXML sInstance;
     return sInstance;
 }
 
-OpenC2PlatformConfig::OpenC2PlatformConfig() {
+OpenC2VendorXML::OpenC2VendorXML() {
     if (const char* envPath = std::getenv("OPENC2_PROPS_XML_PATH"); envPath && envPath[0]) {
         loadFromFile(envPath);
         if (!mProps.empty()) {
-            ALOGI("Loaded %zu platform properties from env %s", mProps.size(), envPath);
+            OPENC2_INFO("Loaded %zu platform properties from env %s", mProps.size(), envPath);
             return;
         }
     }
     static const char* kVendorPropsPath = "/vendor/etc/system_properties.xml";
     loadFromFile(kVendorPropsPath);
     if (!mProps.empty()) {
-        ALOGI("Loaded %zu platform properties from %s", mProps.size(), kVendorPropsPath);
+        OPENC2_INFO("Loaded %zu platform properties from %s", mProps.size(), kVendorPropsPath);
     }
     if (decMpeg2UbwcOnly() || decVp8LegacyOnly() || !encInputUbwcUsage() || encDisable10BitHevc()) {
-        ALOGI("Legacy VIDC firmware compatibility active: mpeg2_ubwc_only=%d vp8_legacy_only=%d enc_input_ubwc=%d enc_disable_10bit_hevc=%d",
+        OPENC2_INFO("Legacy VIDC firmware compatibility active: mpeg2_ubwc_only=%d vp8_legacy_only=%d enc_input_ubwc=%d enc_disable_10bit_hevc=%d",
               decMpeg2UbwcOnly() ? 1 : 0, decVp8LegacyOnly() ? 1 : 0,
               encInputUbwcUsage() ? 1 : 0, encDisable10BitHevc() ? 1 : 0);
     }
 }
 
-void OpenC2PlatformConfig::loadFromFile(const char* path) {
+void OpenC2VendorXML::loadFromFile(const char* path) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) return;
     std::ostringstream ss;
@@ -89,7 +90,7 @@ void OpenC2PlatformConfig::loadFromFile(const char* path) {
     }
 }
 
-int32_t OpenC2PlatformConfig::getInt32(const char* key, int32_t defaultVal) const {
+int32_t OpenC2VendorXML::getInt32(const char* key, int32_t defaultVal) const {
     if (!key) return defaultVal;
     auto it = mProps.find(key);
     if (it == mProps.end() || it->second.empty()) return defaultVal;
@@ -98,7 +99,7 @@ int32_t OpenC2PlatformConfig::getInt32(const char* key, int32_t defaultVal) cons
     return (end && end != it->second.c_str()) ? static_cast<int32_t>(v) : defaultVal;
 }
 
-bool OpenC2PlatformConfig::getBool(const char* key, bool defaultVal) const {
+bool OpenC2VendorXML::getBool(const char* key, bool defaultVal) const {
     if (!key) return defaultVal;
     auto it = mProps.find(key);
     if (it == mProps.end() || it->second.empty()) return defaultVal;

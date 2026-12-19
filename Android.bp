@@ -37,10 +37,7 @@ cc_library_shared {
     rtti: true,
     cflags: [
         "-Wno-deprecated-declarations",
-    ] + select(soong_config_variable("ANDROID", "target_board_platform"), {
-        "msmnile": ["-DVIDC_MSMNILE_HEADER"],
-        default: [],
-    }) + select(soong_config_variable("openc2", "use_dma_heap"), {
+    ] + select(soong_config_variable("openc2", "use_dma_heap"), {
         "true": ["-DOPENC2_USE_DMA_HEAP"],
         default: [],
     }) + select(soong_config_variable("openc2", "gralloc_mapper_version"), {
@@ -59,10 +56,14 @@ cc_library_shared {
         default: ["libion_headers"],
     }),
     srcs: [
-        "src/common/OpenC2PlatformConfig.cpp",
+        "src/common/OpenC2Debug.cpp",
+        "src/common/OpenC2Perf.cpp",
+        "src/common/OpenC2Platform.cpp",
+        "src/common/OpenC2VendorXML.cpp",
         "src/common/OpenC2Alloc.cpp",
         "src/common/OpenC2Gralloc.cpp",
         "src/common/OpenC2V4l2.cpp",
+        "src/common/OpenC2BufferAlignment.cpp",
         "src/common/OpenC2ColorUtils.cpp",
         "src/common/OpenC2Caps.cpp",
         "src/common/OpenC2Registry.cpp",
@@ -77,7 +78,7 @@ cc_library_shared {
         default: ["src/common/OpenC2Ion.cpp"],
     }),
     shared_libs: [
-        "libC2D2",
+        "libdl",
         "libcutils",
         "libhidlbase",
         "libnativewindow",

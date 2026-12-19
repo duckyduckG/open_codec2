@@ -9,6 +9,8 @@
 
 #pragma once
 
+// Prepare graphic input, configure Venus and return compressed Codec2 output.
+
 #include <C2Component.h>
 #include <cutils/native_handle.h>
 
@@ -21,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "OpenC2Debug.h"
 #include "OpenC2C2d.h"
 #include "OpenC2Gralloc.h"
 #include "OpenC2Interface.h"
@@ -31,7 +34,6 @@
 
 namespace openc2 {
 
-// V4L2 Venus video/HEIC encoder component.
 // Supports non-secure & secure zero-copy encoding, RGBA_8888 ScreenRecorder + VPE CSC,
 // HDR10 static metadata, rotation, input crop, temporal layering, B-frames, QP range,
 // intra-refresh (cyclic & random), and libqdMetaData gralloc color/VT timestamp reading.
@@ -59,6 +61,12 @@ public:
     std::shared_ptr<C2ComponentInterface> intf() override;
 
 private:
+    static constexpr uint32_t kOutputBlockAlignment = 64u * 1024u;
+    static constexpr uint32_t kOutputBlockMask = kOutputBlockAlignment - 1u;
+    static constexpr int kOutputFetchAttempts = 3;
+    static constexpr uint32_t kOutputRetryDelayUs = 5000;
+    static constexpr c2_nsecs_t kFenceWaitNs = 50'000'000;
+
     enum class State {
         STOPPED,
         RUNNING,
@@ -71,6 +79,7 @@ private:
         std::shared_ptr<C2Buffer> heldC2Buf;
         native_handle_t* importedHandle = nullptr;
         OpenC2Alloc c2dYuv;          // Populated only when C2D converts RGBA_8888 -> NV12_UBWC/NV12
+        OpenC2Alloc mirrored;  // Lazy CPU fallback when VIDC cannot flip a linear frame.
         OpenC2Alloc inputExtradata;  // Populated when ROI / CVP 2-plane input extradata is enabled
         uint64_t frameIndex = 0;
         int64_t timestampUs = 0;
@@ -121,25 +130,31 @@ private:
 
     bool mHwError = false;
     bool mFlushing = false;
+    uint64_t mFlushEpoch = 0;
     bool mDrainNoEosPending = false;
     bool mDrainNoEosActive = false;
     uint32_t mFlushDoneMask = 0;
     bool mInputConfigured = false;
     bool mUsesC2d = false;
+    bool mUsesYv12 = false;
     OpenC2C2d mC2d;
     bool mCaptureStreamingStarted = false;
     bool mAppliedGrallocColor = false;
     C2ColorAspectsStruct mEffectiveColorAspects {};
     uint32_t mLastBitrate = 0;
     int32_t mLastComplexity = -1;
+    uint32_t mSoftwareMirror = 0;
+    uint32_t mInputSizeImage = 0;
     int32_t mLastHFlip = -1;
     int32_t mLastVFlip = -1;
     int32_t mLastExternalBlur = -1;
     int32_t mLastCvpSkipRatio = -1;
     bool mEncRoiEnabled = false;
     bool mEncCvpEnabled = false;
+    uint32_t mVp8LtrCount = 0;
     bool mUsesConstantQuality = false;
     float mLastFrameRate = 0.0f;
+    float mLastOperatingRate = -1.0f;  // Negative when the control is absent.
     uint32_t mLastV4l2InFmt = 0;
     uint32_t mOutputBufCount = 0;
     uint32_t mCaptureBufCount = 0;

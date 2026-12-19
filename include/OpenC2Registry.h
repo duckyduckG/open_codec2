@@ -9,10 +9,14 @@
 
 #pragma once
 
+// Build the codec registry from vendor XML and available hardware capabilities.
+
 #include <C2Component.h>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "OpenC2Debug.h"
 
 namespace openc2 {
 
@@ -29,7 +33,7 @@ struct CodecDescriptor {
     std::string c2Name;
     std::string mediaType;
     std::string alias;
-    C2Component::kind_t kind = C2Component::KIND_DECODER;
+    C2Component::kind_t kind = C2Component::KIND_OTHER;
     C2Component::domain_t domain = C2Component::DOMAIN_VIDEO;
     CodecType codecType = CodecType::AVC;
     bool isSecure = false;

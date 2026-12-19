@@ -7,12 +7,13 @@
  * See LICENSE for the full license text.
  */
 
+// Manage Venus device queues, codec controls and asynchronous driver events.
+
 #define LOG_TAG "OpenC2V4l2"
 
 #include "OpenC2V4l2.h"
 
 #include <fcntl.h>
-#include <log/log.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -34,32 +35,39 @@ V4l2Device::~V4l2Device() {
     close();
 }
 
-bool V4l2Device::open(bool isDecoder) {
+bool V4l2Device::open(C2Component::kind_t kind) {
+    const bool isDecoder = kind == C2Component::KIND_DECODER;
+    const bool isEncoder = kind == C2Component::KIND_ENCODER;
+    if (!isDecoder && !isEncoder) return false;
+
     close();
-    mIsDecoder = isDecoder;
+    mKind = kind;
     const char* devPath = isDecoder ? "/dev/video32" : "/dev/video33";
     mFd = ::open(devPath, O_RDWR | O_NONBLOCK);
     if (mFd < 0) {
-        ALOGE("open(%s) failed: %s", devPath, std::strerror(errno));
+        OPENC2_ERROR("open(%s) failed: %s", devPath, std::strerror(errno));
         return false;
     }
 
     struct v4l2_capability cap {};
     if (::ioctl(mFd, VIDIOC_QUERYCAP, &cap) != 0) {
-        ALOGE("VIDIOC_QUERYCAP(%s) failed: %s", devPath, std::strerror(errno));
+        OPENC2_ERROR("VIDIOC_QUERYCAP(%s) failed: %s", devPath, std::strerror(errno));
         close();
         return false;
     }
-    ALOGD("Opened %s (driver=%s card=%s caps=0x%x)",
+    // msm_vidc queues an EOS marker on STOP and keeps both queues streaming.
+    // Its command handler has no START operation.
+    mStopQueuesEos = std::strcmp(reinterpret_cast<const char*>(cap.driver), "msm_vidc_driver") == 0;
+    OPENC2_DEBUG("Opened %s (driver=%s card=%s caps=0x%x)",
           devPath, cap.driver, cap.card, cap.capabilities);
 
     if (!subscribeEvents()) {
-        ALOGW("Some V4L2 events could not be subscribed on %s", devPath);
+        OPENC2_WARN("Some V4L2 events could not be subscribed on %s", devPath);
     }
 
     mWakeupFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (mWakeupFd < 0) {
-        ALOGE("eventfd failed: %s", std::strerror(errno));
+        OPENC2_ERROR("eventfd failed: %s", std::strerror(errno));
         close();
         return false;
     }
@@ -114,8 +122,8 @@ bool V4l2Device::subscribeEvents() {
         V4L2_EVENT_MSM_VIDC_HW_UNSUPPORTED,
     };
 
-    const uint32_t* list = mIsDecoder ? kDecEvents : kEncEvents;
-    size_t count = mIsDecoder ? (sizeof(kDecEvents) / sizeof(kDecEvents[0]))
+    const uint32_t* list = mKind == C2Component::KIND_DECODER ? kDecEvents : kEncEvents;
+    size_t count = mKind == C2Component::KIND_DECODER ? (sizeof(kDecEvents) / sizeof(kDecEvents[0]))
                               : (sizeof(kEncEvents) / sizeof(kEncEvents[0]));
     bool allOk = true;
     for (size_t i = 0; i < count; ++i) {
@@ -133,10 +141,42 @@ bool V4l2Device::setCtrl(uint32_t id, int32_t value) {
     struct v4l2_control ctrl {};
     ctrl.id = id;
     ctrl.value = value;
-    if (::ioctl(mFd, VIDIOC_S_CTRL, &ctrl) != 0) {
-        ALOGW("VIDIOC_S_CTRL(id=0x%x, val=%d) failed: %s", id, value, std::strerror(errno));
+    if (::ioctl(mFd, VIDIOC_S_CTRL, &ctrl) == 0) return true;
+
+    // Retry once before the frame is queued. Leave unsupported controls alone.
+    if ((id == V4L2_CID_MPEG_VIDEO_BITRATE || id == V4L2_CID_MPEG_VIDEO_BITRATE_MODE ||
+         id == V4L2_CID_MPEG_VIDC_COMPRESSION_QUALITY || id == V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME) &&
+        (errno == EINTR || errno == EAGAIN || errno == EBUSY || errno == EIO)) {
+        OPENC2_DEBUG("Retry VIDIOC_S_CTRL id=0x%x errno=%d", id, errno);
+        ctrl.value = value;
+        if (::ioctl(mFd, VIDIOC_S_CTRL, &ctrl) == 0) return true;
+    }
+    OPENC2_WARN("VIDIOC_S_CTRL(id=0x%x, val=%d) failed: %s", id, value, std::strerror(errno));
+    return false;
+}
+
+bool V4l2Device::setIntraRefreshPeriod(int32_t frames, bool preferCyclic) {
+    if (mFd < 0 || frames <= 0) return false;
+
+    // Old VIDC logs an error for every missing QUERYCTRL. S_CTRL rejects
+    // unsupported types without that noise and returns the selected value.
+    const auto selectType = [this](int32_t type) {
+        struct v4l2_control ctrl {};
+        ctrl.id = V4L2_CID_MPEG_VIDEO_VIDC_INTRA_REFRESH_TYPE;
+        ctrl.value = type;
+        return ::ioctl(mFd, VIDIOC_S_CTRL, &ctrl) == 0 && ctrl.value == type;
+    };
+    const bool cyclic = preferCyclic && selectType(V4L2_MPEG_VIDEO_VIDC_INTRA_REFRESH_CYCLIC);
+    const bool split = cyclic || selectType(V4L2_MPEG_VIDEO_VIDC_INTRA_REFRESH_RANDOM);
+    // Both controls take frames. The old cyclic control takes macroblocks.
+    const uint32_t id = split ? V4L2_CID_MPEG_VIDC_INTRA_REFRESH_PERIOD
+                              : V4L2_CID_MPEG_VIDC_VIDEO_INTRA_REFRESH_RANDOM;
+    struct v4l2_queryctrl info {};
+    if (!queryCtrl(id, &info) || (info.flags & V4L2_CTRL_FLAG_DISABLED) ||
+        frames < info.minimum || frames > info.maximum || !setCtrl(id, frames)) {
         return false;
     }
+    OPENC2_INFO("Intra refresh: %s, %d frames", cyclic ? "cyclic" : "random", frames);
     return true;
 }
 
@@ -168,7 +208,7 @@ bool V4l2Device::setFmt(enum v4l2_buf_type type, uint32_t width, uint32_t height
     fmt.fmt.pix_mp.pixelformat = pixelformat;
     fmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
     if (::ioctl(mFd, VIDIOC_S_FMT, &fmt) != 0) {
-        ALOGE("VIDIOC_S_FMT(type=%d, %ux%u, fmt=%s(0x%x)) failed: %s",
+        OPENC2_ERROR("VIDIOC_S_FMT(type=%d, %ux%u, fmt=%s(0x%x)) failed: %s",
               static_cast<int>(type), width, height, V4l2PixFmtName(pixelformat),
               pixelformat, std::strerror(errno));
         return false;
@@ -181,12 +221,13 @@ bool V4l2Device::setFmt(enum v4l2_buf_type type, uint32_t width, uint32_t height
 
 bool V4l2Device::getFmt(enum v4l2_buf_type type, struct v4l2_format* outFmt) {
     if (mFd < 0 || !outFmt) return false;
-    std::memset(outFmt, 0, sizeof(*outFmt));
-    outFmt->type = type;
-    if (::ioctl(mFd, VIDIOC_G_FMT, outFmt) != 0) {
-        ALOGE("VIDIOC_G_FMT(type=%d) failed: %s", static_cast<int>(type), std::strerror(errno));
+    struct v4l2_format fmt {};
+    fmt.type = type;
+    if (::ioctl(mFd, VIDIOC_G_FMT, &fmt) != 0) {
+        OPENC2_ERROR("VIDIOC_G_FMT(type=%d) failed: %s", static_cast<int>(type), std::strerror(errno));
         return false;
     }
+    *outFmt = fmt;
     return true;
 }
 
@@ -297,7 +338,7 @@ bool V4l2Device::setFrameRate(float fps) {
     if (setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_FRAME_RATE, q16)) return true;
 
     struct v4l2_streamparm sp {};
-    sp.type = mIsDecoder ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+    sp.type = mKind == C2Component::KIND_DECODER ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
                          : V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     sp.parm.output.timeperframe.numerator = 1000;
     sp.parm.output.timeperframe.denominator = static_cast<uint32_t>(fps * 1000.0f);
@@ -320,7 +361,7 @@ bool V4l2Device::reqBufs(enum v4l2_buf_type type, uint32_t count, uint32_t* actu
     req.type = type;
     req.memory = V4L2_MEMORY_DMABUF;
     if (::ioctl(mFd, VIDIOC_REQBUFS, &req) != 0) {
-        ALOGE("VIDIOC_REQBUFS(type=%d, count=%u) failed: %s",
+        OPENC2_ERROR("VIDIOC_REQBUFS(type=%d, count=%u) failed: %s",
               static_cast<int>(type), count, std::strerror(errno));
         return false;
     }
@@ -362,7 +403,7 @@ bool V4l2Device::qBufOutput(uint32_t index, int fd, uint32_t dataOffset, uint32_
     }
 
     if (::ioctl(mFd, VIDIOC_QBUF, &buf) != 0) {
-        ALOGE("VIDIOC_QBUF(OUT idx=%u fd=%d off=%u len=%u alloc=%u flags=0x%x planes=%u) failed: %s",
+        OPENC2_ERROR("VIDIOC_QBUF(OUT idx=%u fd=%d off=%u len=%u alloc=%u flags=0x%x planes=%u) failed: %s",
               index, fd, dataOffset, payloadLen, planes[0].length, flags, numPlanes,
               std::strerror(errno));
         return false;
@@ -397,7 +438,7 @@ bool V4l2Device::qBufCapture(uint32_t index, int fd, uint32_t allocLen,
     }
 
     if (::ioctl(mFd, VIDIOC_QBUF, &buf) != 0) {
-        ALOGE("VIDIOC_QBUF(CAP idx=%u fd=%d len=%u extraFd=%d extraLen=%u planes=%u) failed: %s",
+        OPENC2_ERROR("VIDIOC_QBUF(CAP idx=%u fd=%d len=%u extraFd=%d extraLen=%u planes=%u) failed: %s",
               index, fd, allocLen, extraFd, extraLen, numPlanes, std::strerror(errno));
         return false;
     }
@@ -410,9 +451,10 @@ bool V4l2Device::streamOn(enum v4l2_buf_type type) {
     if (flag.load()) return true;
     int t = static_cast<int>(type);
     if (::ioctl(mFd, VIDIOC_STREAMON, &t) != 0) {
-        ALOGE("VIDIOC_STREAMON(type=%d) failed: %s", t, std::strerror(errno));
+        OPENC2_ERROR("VIDIOC_STREAMON(type=%d) failed: %s", t, std::strerror(errno));
         return false;
     }
+    OPENC2_DLOG(V4l2, "streamOn kind=%d type=%d", int(mKind), int(type));
     flag.store(true);
     return true;
 }
@@ -425,9 +467,10 @@ bool V4l2Device::streamOff(enum v4l2_buf_type type) {
     int t = static_cast<int>(type);
     if (::ioctl(mFd, VIDIOC_STREAMOFF, &t) != 0) {
         flag.store(true);
-        ALOGW("VIDIOC_STREAMOFF(type=%d) failed: %s", t, std::strerror(errno));
+        OPENC2_WARN("VIDIOC_STREAMOFF(type=%d) failed: %s", t, std::strerror(errno));
         return false;
     }
+    OPENC2_DLOG(V4l2, "streamOff kind=%d type=%d", int(mKind), int(type));
     return true;
 }
 
@@ -439,46 +482,48 @@ bool V4l2Device::isStreaming(enum v4l2_buf_type type) const {
 
 bool V4l2Device::flush(uint32_t flushFlags) {
     if (mFd < 0) return false;
-    if (mIsDecoder) {
+    if (mKind == C2Component::KIND_DECODER) {
         struct v4l2_decoder_cmd cmd {};
         cmd.cmd = V4L2_CMD_FLUSH;
         cmd.flags = flushFlags;
         if (::ioctl(mFd, VIDIOC_DECODER_CMD, &cmd) != 0) {
-            ALOGW("VIDIOC_DECODER_CMD(FLUSH 0x%x) failed: %s", flushFlags, std::strerror(errno));
+            OPENC2_WARN("VIDIOC_DECODER_CMD(FLUSH 0x%x) failed: %s", flushFlags, std::strerror(errno));
             return false;
         }
-    } else {
+    } else if (mKind == C2Component::KIND_ENCODER) {
         struct v4l2_encoder_cmd cmd {};
         cmd.cmd = V4L2_CMD_FLUSH;
         cmd.flags = flushFlags;
         if (::ioctl(mFd, VIDIOC_ENCODER_CMD, &cmd) != 0) {
-            ALOGW("VIDIOC_ENCODER_CMD(FLUSH 0x%x) failed: %s", flushFlags, std::strerror(errno));
+            OPENC2_WARN("VIDIOC_ENCODER_CMD(FLUSH 0x%x) failed: %s", flushFlags, std::strerror(errno));
             return false;
         }
     }
+    OPENC2_DLOG(V4l2, "flush kind=%d flags=0x%x", int(mKind), flushFlags);
     return true;
 }
 
 bool V4l2Device::sendStopCmd() {
     if (mFd < 0) return false;
+    OPENC2_DLOG(V4l2, "sendStopCmd kind=%d streaming=%d", int(mKind), mOutputStreaming.load());
     // Ensure OUTPUT_MPLANE is streaming before issuing STOP.
     if (!mOutputStreaming.load()) {
         if (!streamOn(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) {
             return false;
         }
     }
-    if (mIsDecoder) {
+    if (mKind == C2Component::KIND_DECODER) {
         struct v4l2_decoder_cmd cmd {};
         cmd.cmd = V4L2_DEC_CMD_STOP;
         if (::ioctl(mFd, VIDIOC_DECODER_CMD, &cmd) != 0) {
-            ALOGE("VIDIOC_DECODER_CMD(STOP) failed: %s", std::strerror(errno));
+            OPENC2_ERROR("VIDIOC_DECODER_CMD(STOP) failed: %s", std::strerror(errno));
             return false;
         }
-    } else {
+    } else if (mKind == C2Component::KIND_ENCODER) {
         struct v4l2_encoder_cmd cmd {};
         cmd.cmd = V4L2_ENC_CMD_STOP;
         if (::ioctl(mFd, VIDIOC_ENCODER_CMD, &cmd) != 0) {
-            ALOGE("VIDIOC_ENCODER_CMD(STOP) failed: %s", std::strerror(errno));
+            OPENC2_ERROR("VIDIOC_ENCODER_CMD(STOP) failed: %s", std::strerror(errno));
             return false;
         }
     }
@@ -487,18 +532,19 @@ bool V4l2Device::sendStopCmd() {
 
 bool V4l2Device::sendStartCmd() {
     if (mFd < 0) return false;
-    if (mIsDecoder) {
+    if (mStopQueuesEos) return true;
+    if (mKind == C2Component::KIND_DECODER) {
         struct v4l2_decoder_cmd cmd {};
         cmd.cmd = V4L2_DEC_CMD_START;
         if (::ioctl(mFd, VIDIOC_DECODER_CMD, &cmd) != 0) {
-            ALOGD("VIDIOC_DECODER_CMD(START) returned: %s", std::strerror(errno));
+            OPENC2_DEBUG("VIDIOC_DECODER_CMD(START) returned: %s", std::strerror(errno));
             return false;
         }
-    } else {
+    } else if (mKind == C2Component::KIND_ENCODER) {
         struct v4l2_encoder_cmd cmd {};
         cmd.cmd = V4L2_ENC_CMD_START;
         if (::ioctl(mFd, VIDIOC_ENCODER_CMD, &cmd) != 0) {
-            ALOGD("VIDIOC_ENCODER_CMD(START) returned: %s", std::strerror(errno));
+            OPENC2_DEBUG("VIDIOC_ENCODER_CMD(START) returned: %s", std::strerror(errno));
             return false;
         }
     }
@@ -561,7 +607,7 @@ bool V4l2Device::dequeueBuffer(v4l2_buf_type type, uint32_t numPlanes, V4l2DqBuf
 
 void V4l2Device::pollLoop() {
     ::prctl(PR_SET_NAME, reinterpret_cast<unsigned long>(
-        mIsDecoder ? "C2V4l2DecPoll" : "C2V4l2EncPoll"), 0, 0, 0);
+        mKind == C2Component::KIND_DECODER ? "C2V4l2DecPoll" : "C2V4l2EncPoll"), 0, 0, 0);
 
     struct pollfd pfds[2] {};
     pfds[0].fd = mFd;
@@ -576,7 +622,7 @@ void V4l2Device::pollLoop() {
         int rc = ::ppoll(pfds, 2, &ts, nullptr);
         if (rc < 0) {
             if (errno == EINTR || errno == EAGAIN) continue;
-            ALOGE("ppoll failed: %s", std::strerror(errno));
+            OPENC2_ERROR("ppoll failed: %s", std::strerror(errno));
             if (!mPollStop.load() && mCbs.onFatalError) {
                 mCbs.onFatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
             }
@@ -593,7 +639,7 @@ void V4l2Device::pollLoop() {
 
         if (mPollStop.load()) break;
         if ((pfds[0].revents | pfds[1].revents) & (POLLHUP | POLLNVAL)) {
-            ALOGE("V4L2 poll descriptor lost (video=0x%x wakeup=0x%x)",
+            OPENC2_ERROR("V4L2 poll descriptor lost (video=0x%x wakeup=0x%x)",
                   pfds[0].revents, pfds[1].revents);
             if (mCbs.onFatalError) mCbs.onFatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
             break;
@@ -614,7 +660,7 @@ void V4l2Device::pollLoop() {
                 V4l2DqBufEvent ev {};
                 if (!dequeueBuffer(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, mOutputNumPlanes.load(), ev)) break;
                 if (ev.flags & V4L2_BUF_FLAG_INPUT_UNSUPPORTED) {
-                    ALOGE("V4L2 OUTPUT buffer idx=%u flagged INPUT_UNSUPPORTED", ev.index);
+                    OPENC2_ERROR("V4L2 OUTPUT buffer idx=%u flagged INPUT_UNSUPPORTED", ev.index);
                 }
                 if (mCbs.onOutputDq) mCbs.onOutputDq(ev);
             }
@@ -655,7 +701,7 @@ void V4l2Device::pollLoop() {
                         re.cropWidth = ptr[MSM_VIDC_CROP_WIDTH];
                         re.cropHeight = ptr[MSM_VIDC_CROP_HEIGHT];
                     }
-                    ALOGD("V4L2 PORT_SETTINGS_CHANGED(insuff=%d %ux%u bitDepth=%u picStruct=%u)",
+                    OPENC2_DEBUG("V4L2 PORT_SETTINGS_CHANGED(insuff=%d %ux%u bitDepth=%u picStruct=%u)",
                           re.insufficient ? 1 : 0, re.width, re.height, re.bitDepth, re.picStruct);
                     if (mCbs.onPortReconfig) mCbs.onPortReconfig(re);
                 } else if (ev.type == V4L2_EVENT_MSM_VIDC_FLUSH_DONE) {
@@ -679,7 +725,7 @@ void V4l2Device::pollLoop() {
                            ev.type == V4L2_EVENT_MSM_VIDC_HW_OVERLOAD ||
                            ev.type == V4L2_EVENT_MSM_VIDC_MAX_CLIENTS ||
                            ev.type == V4L2_EVENT_MSM_VIDC_HW_UNSUPPORTED) {
-                    ALOGE("V4L2 fatal hardware event: type=0x%x", ev.type);
+                    OPENC2_ERROR("V4L2 fatal hardware event: type=0x%x", ev.type);
                     if (mCbs.onFatalError) mCbs.onFatalError(ev.type);
                 }
             }
@@ -704,38 +750,61 @@ void V4l2Device::pollLoop() {
 
 uint32_t V4l2Device::CodecTypeToV4l2PixFmt(CodecType type) {
     switch (type) {
-        case CodecType::AVC:   return V4L2_PIX_FMT_H264;
+        case CodecType::AVC:
+            return V4L2_PIX_FMT_H264;
         case CodecType::HEVC:
-        case CodecType::HEIC:  return V4L2_PIX_FMT_HEVC;
-        case CodecType::MPEG2: return V4L2_PIX_FMT_MPEG2;
-        case CodecType::VP8:   return V4L2_PIX_FMT_VP8;
-        case CodecType::VP9:   return V4L2_PIX_FMT_VP9;
+        case CodecType::HEIC:
+            return V4L2_PIX_FMT_HEVC;
+        case CodecType::MPEG2:
+            return V4L2_PIX_FMT_MPEG2;
+        case CodecType::VP8:
+            return V4L2_PIX_FMT_VP8;
+        case CodecType::VP9:
+            return V4L2_PIX_FMT_VP9;
     }
     return V4L2_PIX_FMT_H264;
 }
 
 uint32_t V4l2Device::V4l2PixFmtToHalPixFmt(uint32_t v4l2Fmt) {
     switch (v4l2Fmt) {
-        case V4L2_PIX_FMT_NV12_UBWC:      return PixFmt::VENUS_NV12_UBWC;
-        case V4L2_PIX_FMT_NV12_TP10_UBWC: return PixFmt::VENUS_TP10_UBWC;
+        case V4L2_PIX_FMT_NV21:
+            return PixFmt::VENUS_NV21;
+        case V4L2_PIX_FMT_UYVY:
+            return PixFmt::HAL_UYVY;
+        case V4L2_PIX_FMT_RGBA32:
+            return PixFmt::HAL_RGBA_8888;
+        case V4L2_PIX_FMT_RGBA8888_UBWC:
+            return PixFmt::RGBA_UBWC;
+        case V4L2_PIX_FMT_NV12_UBWC:
+            return PixFmt::VENUS_NV12_UBWC;
+        case V4L2_PIX_FMT_NV12_TP10_UBWC:
+            return PixFmt::VENUS_TP10_UBWC;
         case V4L2_PIX_FMT_NV12_P010_UBWC:
         case V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_P010_VENUS:
             return PixFmt::VENUS_P010;
         case V4L2_PIX_FMT_NV12:
         case V4L2_PIX_FMT_NV12_128:
-        case V4L2_PIX_FMT_NV12_512:       return PixFmt::VENUS_NV12;
-        default:                          return PixFmt::VENUS_NV12_UBWC;
+        case V4L2_PIX_FMT_NV12_512:
+            return PixFmt::VENUS_NV12;
+        default:
+            return PixFmt::VENUS_NV12_UBWC;
     }
 }
 
 uint32_t V4l2Device::HalPixFmtToV4l2PixFmt(int32_t halFmt, bool isUbwc) {
     const uint32_t uf = static_cast<uint32_t>(halFmt);
-    // HAL_PIXEL_FORMAT_RGBA_8888 (0x1) / RGBX_8888 (0x2)
-    if (uf == 0x1u || uf == 0x2u) {
-        return isUbwc ? V4L2_PIX_FMT_RGBA8888_UBWC : V4L2_PIX_FMT_RGB32;
+    if (uf == PixFmt::HAL_UYVY) return V4L2_PIX_FMT_UYVY;
+    if (uf == PixFmt::RGBA_UBWC) return V4L2_PIX_FMT_RGBA8888_UBWC;
+    if (uf == PixFmt::HAL_RGBA_8888 || uf == PixFmt::HAL_RGBX_8888) {
+        return isUbwc ? V4L2_PIX_FMT_RGBA8888_UBWC : V4L2_PIX_FMT_RGBA32;
     }
-    if (uf == PixFmt::HAL_YCRCB_420_SP) {
+    if (uf == PixFmt::HAL_YCRCB_420_SP || uf == PixFmt::VENUS_NV21) {
         return V4L2_PIX_FMT_NV21;
+    }
+    if (uf == PixFmt::NV12_LINEAR_FLEX) return V4L2_PIX_FMT_NV12_128;
+    if (uf == PixFmt::NV12_UBWC_FLEX || uf == PixFmt::NV12_UBWC_FLEX_2 ||
+        uf == PixFmt::NV12_UBWC_FLEX_4 || uf == PixFmt::NV12_UBWC_FLEX_8) {
+        return V4L2_PIX_FMT_NV12_UBWC;
     }
     if (uf == PixFmt::VENUS_TP10_UBWC) return V4L2_PIX_FMT_NV12_TP10_UBWC;
     if (uf == PixFmt::VENUS_P010) {
@@ -753,40 +822,93 @@ uint32_t V4l2Device::HalPixFmtToV4l2PixFmt(int32_t halFmt, bool isUbwc) {
 
 const char* V4l2Device::V4l2PixFmtName(uint32_t v4l2Fmt) {
     switch (v4l2Fmt) {
-        case V4L2_PIX_FMT_H264:                    return "H264";
-        case V4L2_PIX_FMT_HEVC:                    return "HEVC";
-        case V4L2_PIX_FMT_VP8:                     return "VP8";
-        case V4L2_PIX_FMT_VP9:                     return "VP9";
-        case V4L2_PIX_FMT_MPEG2:                   return "MPEG2";
-        case V4L2_PIX_FMT_NV12:                    return "NV12";
-        case V4L2_PIX_FMT_NV21:                    return "NV21";
-        case V4L2_PIX_FMT_NV12_128:                return "NV12_128";
-        case V4L2_PIX_FMT_NV12_512:                return "NV12_512";
-        case V4L2_PIX_FMT_NV12_UBWC:               return "NV12_UBWC";
-        case V4L2_PIX_FMT_NV12_TP10_UBWC:          return "NV12_TP10_UBWC";
-        case V4L2_PIX_FMT_NV12_P010_UBWC:          return "NV12_P010_UBWC";
-        case V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_P010_VENUS: return "P010_VENUS";
-        case V4L2_PIX_FMT_RGBA8888_UBWC:           return "RGBA8888_UBWC";
-        case V4L2_PIX_FMT_RGB32:                   return "RGB32";
-        default:                                   return "UNKNOWN";
+        case V4L2_PIX_FMT_H264:
+            return "H264";
+        case V4L2_PIX_FMT_HEVC:
+            return "HEVC";
+        case V4L2_PIX_FMT_VP8:
+            return "VP8";
+        case V4L2_PIX_FMT_VP9:
+            return "VP9";
+        case V4L2_PIX_FMT_MPEG2:
+            return "MPEG2";
+        case V4L2_PIX_FMT_NV12:
+            return "NV12";
+        case V4L2_PIX_FMT_NV21:
+            return "NV21";
+        case V4L2_PIX_FMT_NV12_128:
+            return "NV12_128";
+        case V4L2_PIX_FMT_NV12_512:
+            return "NV12_512";
+        case V4L2_PIX_FMT_NV12_UBWC:
+            return "NV12_UBWC";
+        case V4L2_PIX_FMT_NV12_TP10_UBWC:
+            return "NV12_TP10_UBWC";
+        case V4L2_PIX_FMT_NV12_P010_UBWC:
+            return "NV12_P010_UBWC";
+        case V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_P010_VENUS:
+            return "P010_VENUS";
+        case V4L2_PIX_FMT_RGBA8888_UBWC:
+            return "RGBA8888_UBWC";
+        case V4L2_PIX_FMT_UYVY:
+            return "UYVY";
+        case V4L2_PIX_FMT_RGBA32:
+            return "RGBA32";
+        case V4L2_PIX_FMT_RGB32:
+            return "RGB32";
+        default:
+            return "UNKNOWN";
     }
 }
 
 const char* V4l2Device::HalPixFmtName(uint32_t halFmt) {
     switch (halFmt) {
-        case 0x1u:                      return "RGBA_8888";
-        case 0x2u:                      return "RGBX_8888";
-        case PixFmt::HAL_YCRCB_420_SP:  return "YCrCb_420_SP";
-        case PixFmt::HAL_YCBCR_420_888: return "YCbCr_420_888";
-        case PixFmt::HAL_IMPL_DEFINED:  return "IMPL_DEFINED";
-        case PixFmt::VENUS_NV12:        return "VENUS_NV12";
-        case PixFmt::VENUS_NV12_UBWC:   return "VENUS_NV12_UBWC";
-        case PixFmt::VENUS_TP10_UBWC:   return "VENUS_TP10_UBWC";
-        case PixFmt::VENUS_P010:        return "VENUS_P010";
-        case PixFmt::VENUS_NV12_HEIF:   return "VENUS_NV12_HEIF";
-        case PixFmt::HAL_NV12_HEIF:     return "HAL_NV12_HEIF";
-        case PixFmt::HAL_NV12_ENCODEABLE: return "NV12_ENCODEABLE";
-        default:                        return "UNKNOWN";
+        case PixFmt::HAL_YV12:
+            return "YV12";
+        case PixFmt::HAL_YCBCR_420_SP:
+            return "YCBCR_420_SP";
+        case PixFmt::HAL_UYVY:
+            return "UYVY";
+        case PixFmt::VENUS_NV21:
+            return "VENUS_NV21";
+        case PixFmt::NV12_LINEAR_FLEX:
+            return "NV12_LINEAR_FLEX";
+        case PixFmt::NV12_UBWC_FLEX:
+            return "NV12_UBWC_FLEX";
+        case PixFmt::NV12_UBWC_FLEX_2:
+            return "NV12_UBWC_FLEX_2";
+        case PixFmt::NV12_UBWC_FLEX_4:
+            return "NV12_UBWC_FLEX_4";
+        case PixFmt::NV12_UBWC_FLEX_8:
+            return "NV12_UBWC_FLEX_8";
+        case PixFmt::RGBA_UBWC:
+            return "RGBA_UBWC";
+        case PixFmt::HAL_RGBA_8888:
+            return "RGBA_8888";
+        case PixFmt::HAL_RGBX_8888:
+            return "RGBX_8888";
+        case PixFmt::HAL_YCRCB_420_SP:
+            return "YCrCb_420_SP";
+        case PixFmt::HAL_YCBCR_420_888:
+            return "YCbCr_420_888";
+        case PixFmt::HAL_IMPL_DEFINED:
+            return "IMPL_DEFINED";
+        case PixFmt::VENUS_NV12:
+            return "VENUS_NV12";
+        case PixFmt::VENUS_NV12_UBWC:
+            return "VENUS_NV12_UBWC";
+        case PixFmt::VENUS_TP10_UBWC:
+            return "VENUS_TP10_UBWC";
+        case PixFmt::VENUS_P010:
+            return "VENUS_P010";
+        case PixFmt::VENUS_NV12_HEIF:
+            return "VENUS_NV12_HEIF";
+        case PixFmt::HAL_NV12_HEIF:
+            return "HAL_NV12_HEIF";
+        case PixFmt::HAL_NV12_ENCODEABLE:
+            return "NV12_ENCODEABLE";
+        default:
+            return "UNKNOWN";
     }
 }
 
@@ -822,14 +944,22 @@ void V4l2Device::ParseVenusExtradata(const void* data, size_t maxBytes, DecodedE
                         out->cropWidth = crop->display_width;
                         out->cropHeight = crop->display_height;
                     }
+                    if (crop->misr_info[0].misr_set != 0) {
+                        out->hasMisr = true;
+                        std::memcpy(out->misrDpbLuma, crop->misr_info[0].misr_dpb_luma,
+                                    sizeof(out->misrDpbLuma));
+                        std::memcpy(out->misrOpbLuma, crop->misr_info[0].misr_opb_luma,
+                                    sizeof(out->misrOpbLuma));
+                    }
                 }
                 break;
             }
             case MSM_VIDC_EXTRADATA_INDEX: {
-                if (payloadAvail >= sizeof(uint32_t) + sizeof(struct msm_vidc_output_crop_payload)) {
+                if (payloadAvail >= sizeof(uint32_t)) {
                     uint32_t subType = 0;
                     std::memcpy(&subType, payload, sizeof(subType));
-                    if (subType == MSM_VIDC_EXTRADATA_OUTPUT_CROP) {
+                    if (subType == MSM_VIDC_EXTRADATA_OUTPUT_CROP &&
+                        payloadAvail >= sizeof(uint32_t) + sizeof(struct msm_vidc_output_crop_payload)) {
                         const auto* crop = reinterpret_cast<const struct msm_vidc_output_crop_payload*>(
                             payload + sizeof(uint32_t));
                         if (crop->display_width > 0 && crop->display_height > 0) {
@@ -838,6 +968,33 @@ void V4l2Device::ParseVenusExtradata(const void* data, size_t maxBytes, DecodedE
                             out->cropTop = crop->top;
                             out->cropWidth = crop->display_width;
                             out->cropHeight = crop->display_height;
+                        }
+                        if (crop->misr_info[0].misr_set != 0) {
+                            out->hasMisr = true;
+                            std::memcpy(out->misrDpbLuma, crop->misr_info[0].misr_dpb_luma,
+                                        sizeof(out->misrDpbLuma));
+                            std::memcpy(out->misrOpbLuma, crop->misr_info[0].misr_opb_luma,
+                                        sizeof(out->misrOpbLuma));
+                        }
+                    } else if (subType == MSM_VIDC_EXTRADATA_ASPECT_RATIO &&
+                               payloadAvail >= sizeof(uint32_t) + sizeof(struct msm_vidc_aspect_ratio_payload)) {
+                        const auto* ar = reinterpret_cast<const struct msm_vidc_aspect_ratio_payload*>(
+                            payload + sizeof(uint32_t));
+                        if (ar->aspect_width > 0 && ar->aspect_height > 0) {
+                            out->hasAspectRatio = true;
+                            out->aspectWidth = ar->aspect_width;
+                            out->aspectHeight = ar->aspect_height;
+                        }
+                    } else if (subType == MSM_VIDC_EXTRADATA_INPUT_CROP &&
+                               payloadAvail >= sizeof(uint32_t) + sizeof(struct msm_vidc_input_crop_payload)) {
+                        const auto* ic = reinterpret_cast<const struct msm_vidc_input_crop_payload*>(
+                            payload + sizeof(uint32_t));
+                        if (ic->width > 0 && ic->height > 0 && !out->hasCrop) {
+                            out->hasCrop = true;
+                            out->cropLeft = ic->left;
+                            out->cropTop = ic->top;
+                            out->cropWidth = ic->width;
+                            out->cropHeight = ic->height;
                         }
                     }
                 }
@@ -1031,6 +1188,7 @@ void V4l2Device::ParseVenusExtradata(const void* data, size_t maxBytes, DecodedE
                     uint32_t concealed = 0;
                     std::memcpy(&concealed, payload, sizeof(concealed));
                     out->concealedMbs = concealed;
+                    if (concealed) out->dataCorrupt = true;
                 }
                 break;
             }
@@ -1051,12 +1209,133 @@ void V4l2Device::ParseVenusExtradata(const void* data, size_t maxBytes, DecodedE
                 }
                 break;
             }
+            case MSM_VIDC_EXTRADATA_PANSCAN_WINDOW: {
+                if (payloadAvail >= sizeof(struct msm_vidc_panscan_window_payload)) {
+                    const auto* ps =
+                        reinterpret_cast<const struct msm_vidc_panscan_window_payload*>(payload);
+                    if (ps->num_panscan_windows > 0) {
+                        out->hasPanScan = true;
+                        out->panScanLeft = ps->wnd[0].panscan_width_offset;
+                        out->panScanTop = ps->wnd[0].panscan_height_offset;
+                        out->panScanWidth = ps->wnd[0].panscan_window_width;
+                        out->panScanHeight = ps->wnd[0].panscan_window_height;
+                    }
+                }
+                break;
+            }
+            case MSM_VIDC_EXTRADATA_ASPECT_RATIO: {
+                if (payloadAvail >= sizeof(struct msm_vidc_aspect_ratio_payload)) {
+                    const auto* ar =
+                        reinterpret_cast<const struct msm_vidc_aspect_ratio_payload*>(payload);
+                    if (ar->aspect_width > 0 && ar->aspect_height > 0) {
+                        out->hasAspectRatio = true;
+                        out->aspectWidth = ar->aspect_width;
+                        out->aspectHeight = ar->aspect_height;
+                    }
+                }
+                break;
+            }
+            case MSM_VIDC_EXTRADATA_METADATA_LTRINFO: {
+                if (payloadAvail >= sizeof(uint32_t)) {
+                    uint32_t ltr = 0;
+                    std::memcpy(&ltr, payload, sizeof(ltr));
+                    out->hasLtrInfo = true;
+                    out->ltrIndex = ltr;
+                }
+                break;
+            }
+            case MSM_VIDC_EXTRADATA_HDR_HIST: {
+                const size_t binCount = std::min<size_t>(payloadAvail / sizeof(uint32_t), 1024u);
+                if (binCount > 0) {
+                    out->hasHdrHistogram = true;
+                    out->hdrHistogram.resize(binCount);
+                    std::memcpy(out->hdrHistogram.data(), payload, binCount * sizeof(uint32_t));
+                }
+                break;
+            }
             default:
                 break;
         }
 
         offset += hdr->size;
     }
+}
+
+size_t V4l2Device::BuildEncoderInputExtradata(const EncoderInputExtradata& in,
+                                              void* dstBuf, size_t dstCap) {
+    if (!dstBuf || dstCap < sizeof(struct msm_vidc_extradata_header)) return 0;
+    auto* dst = static_cast<uint8_t*>(dstBuf);
+    size_t off = 0;
+    constexpr size_t kHdrPrefix = offsetof(struct msm_vidc_extradata_header, data);
+    constexpr size_t kTermSize = sizeof(struct msm_vidc_extradata_header);
+
+    auto align4 = [](size_t n) -> size_t { return (n + 3u) & ~size_t{3u}; };
+
+    if (in.hasRoi) {
+        const size_t mapLen = in.roiQpMap.size();
+        const size_t payloadBytes =
+            align4(offsetof(struct msm_vidc_roi_qp_payload, data) + mapLen);
+        const size_t totalEntry = align4(kHdrPrefix + payloadBytes);
+        if (off + totalEntry + kTermSize <= dstCap) {
+            auto* hdr = reinterpret_cast<struct msm_vidc_extradata_header*>(dst + off);
+            std::memset(hdr, 0, totalEntry);
+            hdr->size = static_cast<uint32_t>(totalEntry);
+            hdr->version = 1;
+            hdr->type = MSM_VIDC_EXTRADATA_ROI_QP;
+            hdr->data_size = static_cast<uint32_t>(payloadBytes);
+            auto* roi = reinterpret_cast<struct msm_vidc_roi_qp_payload*>(hdr->data);
+            roi->upper_qp_offset = in.roiUpperQpOffset;
+            roi->lower_qp_offset = in.roiLowerQpOffset;
+            roi->b_roi_info = 1;
+            roi->mbi_info_size = static_cast<uint32_t>(mapLen);
+            if (mapLen > 0) {
+                std::memcpy(roi->data, in.roiQpMap.data(), mapLen);
+            }
+            off += totalEntry;
+        }
+    }
+
+    if (in.hasHdr10Plus && !in.hdr10Plus.empty()) {
+        const size_t dataLen = std::min<size_t>(in.hdr10Plus.size(), 1024u);
+        const size_t payloadBytes =
+            align4(offsetof(struct msm_vidc_hdr10plus_metadata_payload, data) + dataLen);
+        const size_t totalEntry = align4(kHdrPrefix + payloadBytes);
+        if (off + totalEntry + kTermSize <= dstCap) {
+            auto* hdr = reinterpret_cast<struct msm_vidc_extradata_header*>(dst + off);
+            std::memset(hdr, 0, totalEntry);
+            hdr->size = static_cast<uint32_t>(totalEntry);
+            hdr->version = 1;
+            hdr->type = MSM_VIDC_EXTRADATA_HDR10PLUS_METADATA;
+            hdr->data_size = static_cast<uint32_t>(payloadBytes);
+            auto* h10p = reinterpret_cast<struct msm_vidc_hdr10plus_metadata_payload*>(hdr->data);
+            h10p->size = static_cast<uint32_t>(dataLen);
+            std::memcpy(h10p->data, in.hdr10Plus.data(), dataLen);
+            off += totalEntry;
+        }
+    }
+
+    if (in.hasCvp && !in.cvpPayload.empty()) {
+        constexpr size_t kCvpBytes = sizeof(struct msm_vidc_enc_cvp_metadata_payload);
+        const size_t totalEntry = align4(kHdrPrefix + kCvpBytes);
+        if (off + totalEntry + kTermSize <= dstCap) {
+            auto* hdr = reinterpret_cast<struct msm_vidc_extradata_header*>(dst + off);
+            std::memset(hdr, 0, totalEntry);
+            hdr->size = static_cast<uint32_t>(totalEntry);
+            hdr->version = 1;
+            hdr->type = MSM_VIDC_EXTRADATA_CVP_METADATA;
+            hdr->data_size = static_cast<uint32_t>(kCvpBytes);
+            const size_t copyLen = std::min<size_t>(in.cvpPayload.size(), kCvpBytes);
+            std::memcpy(hdr->data, in.cvpPayload.data(), copyLen);
+            off += totalEntry;
+        }
+    }
+
+    auto* term = reinterpret_cast<struct msm_vidc_extradata_header*>(dst + off);
+    std::memset(term, 0, kTermSize);
+    term->size = static_cast<uint32_t>(kTermSize);
+    term->type = MSM_VIDC_EXTRADATA_NONE;
+    off += kTermSize;
+    return off;
 }
 
 }  // namespace openc2

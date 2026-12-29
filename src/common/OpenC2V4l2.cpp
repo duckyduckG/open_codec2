@@ -338,12 +338,18 @@ bool V4l2Device::setFrameRate(float fps) {
     if (setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_FRAME_RATE, q16)) return true;
 
     struct v4l2_streamparm sp {};
-    sp.type = mKind == C2Component::KIND_DECODER ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
-                         : V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-    sp.parm.output.timeperframe.numerator = 1000;
-    sp.parm.output.timeperframe.denominator = static_cast<uint32_t>(fps * 1000.0f);
-    return sp.parm.output.timeperframe.denominator != 0 &&
-           ::ioctl(mFd, VIDIOC_S_PARM, &sp) == 0;
+    const uint32_t den = static_cast<uint32_t>(fps * 1000.0f);
+    if (den == 0) return false;
+    if (mKind == C2Component::KIND_DECODER) {
+        sp.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        sp.parm.capture.timeperframe.numerator = 1000;
+        sp.parm.capture.timeperframe.denominator = den;
+    } else {
+        sp.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+        sp.parm.output.timeperframe.numerator = 1000;
+        sp.parm.output.timeperframe.denominator = den;
+    }
+    return ::ioctl(mFd, VIDIOC_S_PARM, &sp) == 0;
 }
 
 bool V4l2Device::setOperatingRate(float fps) {
@@ -386,8 +392,14 @@ bool V4l2Device::qBufOutput(uint32_t index, int fd, uint32_t dataOffset, uint32_
     buf.length = numPlanes;
     buf.m.planes = planes;
     buf.flags = flags;
-    buf.timestamp.tv_sec = static_cast<time_t>(timestampUs / 1000000LL);
-    buf.timestamp.tv_usec = static_cast<suseconds_t>(timestampUs % 1000000LL);
+    int64_t sec = timestampUs / 1000000LL;
+    int64_t usec = timestampUs % 1000000LL;
+    if (usec < 0) {
+        usec += 1000000LL;
+        --sec;
+    }
+    buf.timestamp.tv_sec = static_cast<time_t>(sec);
+    buf.timestamp.tv_usec = static_cast<suseconds_t>(usec);
 
     planes[0].m.fd = fd;
     planes[0].data_offset = dataOffset;

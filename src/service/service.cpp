@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
     android::SetUpMinijail(kBaseSeccompPolicyPath, kExtSeccompPolicyPath);
 
     if (argc > 0 && argv != nullptr && argv[0] != nullptr) {
-        ::strlcpy(argv[0], "media.hwcodec", std::strlen(argv[0]));
+        ::strlcpy(argv[0], "media.hwcodec", std::strlen(argv[0]) + 1);
     }
 
     ABinderProcess_setThreadPoolMaxThreadCount(16);

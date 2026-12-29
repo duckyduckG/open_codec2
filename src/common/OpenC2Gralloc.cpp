@@ -20,8 +20,9 @@
 #include <android/hardware/graphics/mapper/3.0/IMapper.h>
 #endif
 #include <gr_priv_handle.h>
-#include <limits>
 #include <sys/stat.h>
+
+#include <limits>
 
 namespace openc2 {
 
@@ -51,6 +52,11 @@ OpenC2Gralloc::OpenC2Gralloc() {
         OPENC2_ERROR("Failed to get %s service", kMapperTag);
     }
     mMapperImpl = holder;
+}
+
+OpenC2Gralloc::~OpenC2Gralloc() {
+    delete static_cast<MapperHolder*>(mMapperImpl);
+    mMapperImpl = nullptr;
 }
 
 bool OpenC2Gralloc::inspectPrivateHandle(const native_handle_t* importedHandle,

@@ -12,11 +12,10 @@
 // Read codec policy and feature switches from the vendor system properties XML.
 
 #include <C2Component.h>
+
 #include <cstdint>
 #include <string>
 #include <unordered_map>
-
-#include "OpenC2Debug.h"
 
 namespace openc2 {
 
@@ -36,7 +35,6 @@ public:
     bool encInputUbwcUsage() const { return getBool("vidc_enc_input_ubwc_usage", true); }
     int32_t encBitrateSavings() const { return getInt32("vidc_enc_bitrate_savings_enable", 1); }
     bool encCscCustomMatrix() const { return getBool("vidc_enc_csc_custom_matrix", false); }
-    int32_t decArbModeOverride() const { return getInt32("vidc_dec_arb_mode_override", 7); }
     int32_t decConcealColor8Bit() const {
         return getInt32("vidc_dec_conceal_color_8bit", DEFAULT_VIDEO_CONCEAL_COLOR_BLACK /* 0x08020010 */);
     }

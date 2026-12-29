@@ -9,14 +9,13 @@
 
 #pragma once
 
-// Build the codec registry from vendor XML and available hardware capabilities.
+// Build the codec registry from probed V4L2 hardware capabilities.
 
 #include <C2Component.h>
+
 #include <cstdint>
 #include <string>
 #include <vector>
-
-#include "OpenC2Debug.h"
 
 namespace openc2 {
 
@@ -49,9 +48,10 @@ struct CodecDescriptor {
     uint32_t maxInstances = 16;
 };
 
-// Dynamically loaded from /vendor/etc/media_codecs_c2.xml (with V4L2 Venus
-// VIDIOC_ENUM_FRAMESIZES hardware probing for any unspecified limits).
+// Dynamically probed from live V4L2 hardware capabilities + OpenC2Platform.
 const std::vector<CodecDescriptor>& GetCodecDescriptors();
+// Re-probe hardware capabilities directly (useful for unit tests with mock V4L2).
+std::vector<CodecDescriptor> ProbeCodecDescriptors();
 const CodecDescriptor* FindCodecDescriptor(const std::string& c2Name);
 
 }  // namespace openc2

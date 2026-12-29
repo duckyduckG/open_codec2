@@ -13,6 +13,8 @@
 
 #include "OpenC2ColorUtils.h"
 
+#include "OpenC2Debug.h"
+
 #include <dlfcn.h>
 
 #include <gr_priv_handle.h>
@@ -181,6 +183,17 @@ uint32_t OpenC2ColorUtils::ColorAspectsToDataSpace(const C2ColorAspectsStruct& c
     return ds;
 }
 
+namespace {
+
+static uint32_t ClampFloatToUint32(float v, float scale, uint32_t maxVal) {
+    if (!std::isfinite(v) || v <= 0.0f) return 0u;
+    const double scaled = static_cast<double>(v) * static_cast<double>(scale);
+    if (scaled >= static_cast<double>(maxVal)) return maxVal;
+    return static_cast<uint32_t>(std::llround(scaled));
+}
+
+}  // namespace
+
 void OpenC2ColorUtils::ToQdColorMetaData(const C2ColorAspectsStruct& ca,
                                         const C2HdrStaticMetadataStruct* hdrStatic,
                                         const std::vector<uint8_t>* hdr10Plus,
@@ -275,35 +288,36 @@ void OpenC2ColorUtils::ToQdColorMetaData(const C2ColorAspectsStruct& ca,
 
     if (hdrStatic) {
         const auto& m = hdrStatic->mastering;
-        if (m.maxLuminance > 0.0f) {
+        if (std::isfinite(m.maxLuminance) && m.maxLuminance > 0.0f) {
             out->masteringDisplayInfo.colorVolumeSEIEnabled = true;
             // SDM ColorMetaData uses R=0, G=1, B=2 order in 1/50000 units
             out->masteringDisplayInfo.primaries.rgbPrimaries[0][0] =
-                static_cast<uint32_t>(std::lround(m.red.x * 50000.0f));
+                ClampFloatToUint32(m.red.x, 50000.0f, 50000u);
             out->masteringDisplayInfo.primaries.rgbPrimaries[0][1] =
-                static_cast<uint32_t>(std::lround(m.red.y * 50000.0f));
+                ClampFloatToUint32(m.red.y, 50000.0f, 50000u);
             out->masteringDisplayInfo.primaries.rgbPrimaries[1][0] =
-                static_cast<uint32_t>(std::lround(m.green.x * 50000.0f));
+                ClampFloatToUint32(m.green.x, 50000.0f, 50000u);
             out->masteringDisplayInfo.primaries.rgbPrimaries[1][1] =
-                static_cast<uint32_t>(std::lround(m.green.y * 50000.0f));
+                ClampFloatToUint32(m.green.y, 50000.0f, 50000u);
             out->masteringDisplayInfo.primaries.rgbPrimaries[2][0] =
-                static_cast<uint32_t>(std::lround(m.blue.x * 50000.0f));
+                ClampFloatToUint32(m.blue.x, 50000.0f, 50000u);
             out->masteringDisplayInfo.primaries.rgbPrimaries[2][1] =
-                static_cast<uint32_t>(std::lround(m.blue.y * 50000.0f));
+                ClampFloatToUint32(m.blue.y, 50000.0f, 50000u);
             out->masteringDisplayInfo.primaries.whitePoint[0] =
-                static_cast<uint32_t>(std::lround(m.white.x * 50000.0f));
+                ClampFloatToUint32(m.white.x, 50000.0f, 50000u);
             out->masteringDisplayInfo.primaries.whitePoint[1] =
-                static_cast<uint32_t>(std::lround(m.white.y * 50000.0f));
+                ClampFloatToUint32(m.white.y, 50000.0f, 50000u);
             out->masteringDisplayInfo.maxDisplayLuminance =
-                static_cast<uint32_t>(std::lround(m.maxLuminance));
+                ClampFloatToUint32(m.maxLuminance, 1.0f, 0xFFFFFFFFu);
             out->masteringDisplayInfo.minDisplayLuminance =
-                static_cast<uint32_t>(std::lround(m.minLuminance * 10000.0f));
+                ClampFloatToUint32(m.minLuminance, 10000.0f, 0xFFFFFFFFu);
         }
-        if (hdrStatic->maxCll > 0.0f || hdrStatic->maxFall > 0.0f) {
+        if ((std::isfinite(hdrStatic->maxCll) && hdrStatic->maxCll > 0.0f) ||
+            (std::isfinite(hdrStatic->maxFall) && hdrStatic->maxFall > 0.0f)) {
             out->contentLightLevel.lightLevelSEIEnabled = true;
             out->contentLightLevel.maxContentLightLevel =
-                static_cast<uint32_t>(std::lround(hdrStatic->maxCll));
-            const uint32_t fall = static_cast<uint32_t>(std::lround(hdrStatic->maxFall));
+                ClampFloatToUint32(hdrStatic->maxCll, 1.0f, 0xFFFFu);
+            const uint32_t fall = ClampFloatToUint32(hdrStatic->maxFall, 1.0f, 0xFFFFu);
             // Populate both legacy (minPicAverageLightLevel) and CTA-861-G (maxPicAverageLightLevel)
             // fields for full compatibility across msmnile and newer SDM versions.
             out->contentLightLevel.minPicAverageLightLevel = fall;

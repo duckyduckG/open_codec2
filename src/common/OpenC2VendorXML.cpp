@@ -13,15 +13,34 @@
 
 #include "OpenC2VendorXML.h"
 
-
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 
+#include "OpenC2Debug.h"
+
 namespace openc2 {
 
 namespace {
+
+static std::string StripXmlComments(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    size_t i = 0;
+    while (i < raw.size()) {
+        if (raw.compare(i, 4, "<!--") == 0) {
+            size_t end = raw.find("-->", i + 4);
+            if (end == std::string::npos) {
+                break;
+            }
+            i = end + 3;
+        } else {
+            out.push_back(raw[i++]);
+        }
+    }
+    return out;
+}
 
 static std::string ExtractAttr(const std::string& tag, const std::string& key) {
     std::string pat = key + "=";
@@ -74,7 +93,7 @@ void OpenC2VendorXML::loadFromFile(const char* path) {
     if (!ifs.is_open()) return;
     std::ostringstream ss;
     ss << ifs.rdbuf();
-    const std::string xml = ss.str();
+    const std::string xml = StripXmlComments(ss.str());
 
     size_t pos = 0;
     while ((pos = xml.find("<property", pos)) != std::string::npos) {

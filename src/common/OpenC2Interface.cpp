@@ -525,7 +525,11 @@ void OpenC2Interface::initDecoderParams() {
             .build());
 
     C2Allocator::id_t inputAllocators[] = {
+#ifdef OPENC2_USE_DMA_HEAP
+        static_cast<C2Allocator::id_t>(android::C2PlatformAllocatorStore::DMABUFHEAP),
+#else
         static_cast<C2Allocator::id_t>(android::C2PlatformAllocatorStore::ION),
+#endif
     };
     C2Allocator::id_t outputAllocators[] = {
         static_cast<C2Allocator::id_t>(android::C2PlatformAllocatorStore::GRALLOC),
@@ -845,7 +849,11 @@ void OpenC2Interface::initEncoderParams() {
         static_cast<C2Allocator::id_t>(android::C2PlatformAllocatorStore::GRALLOC),
     };
     C2Allocator::id_t outputAllocators[] = {
+#ifdef OPENC2_USE_DMA_HEAP
+        static_cast<C2Allocator::id_t>(android::C2PlatformAllocatorStore::DMABUFHEAP),
+#else
         static_cast<C2Allocator::id_t>(android::C2PlatformAllocatorStore::ION),
+#endif
     };
     C2BlockPool::local_id_t outputPoolIds[] = {C2BlockPool::BASIC_LINEAR};
 
@@ -938,10 +946,11 @@ void OpenC2Interface::initEncoderParams() {
     addParameter(
         DefineParam(mBitrateMode, C2_PARAMKEY_BITRATE_MODE)
             .withDefault(new C2StreamBitrateModeTuning::output(
-                0u, mDesc.isCqMode ? C2Config::BITRATE_CONST : C2Config::BITRATE_VARIABLE))
+                0u, mDesc.isCqMode ? C2Config::BITRATE_IGNORE : C2Config::BITRATE_VARIABLE))
             .withFields({C2F(mBitrateMode, value).oneOf({
                 C2Config::BITRATE_VARIABLE,
                 C2Config::BITRATE_CONST,
+                C2Config::BITRATE_CONST_SKIP_ALLOWED,
                 C2Config::BITRATE_IGNORE,
             })})
             .withSetter(Setter<decltype(*mBitrateMode)>::NonStrictValueWithNoDeps)
@@ -1682,11 +1691,13 @@ uint32_t OpenC2Interface::getPrependHeaderMode() const {
 }
 
 int32_t OpenC2Interface::getEncBitrateModeExt() const {
+    auto lk = lock();
     return mEncBitrateModeExt ? mEncBitrateModeExt->value : 0;
 }
 
 bool OpenC2Interface::getEncHdr10PlusInput(std::vector<uint8_t>* out) const {
     if (!out) return false;
+    auto lk = lock();
     if (mEncHdr10Plus && mEncHdr10Plus->flexCount() > 0) {
         out->assign(mEncHdr10Plus->m.value, mEncHdr10Plus->m.value + mEncHdr10Plus->flexCount());
         return true;
@@ -1700,14 +1711,17 @@ bool OpenC2Interface::getEncHdr10PlusInput(std::vector<uint8_t>* out) const {
 }
 
 int32_t OpenC2Interface::getEncVbvDelay() const {
+    auto lk = lock();
     return mEncVbvDelay ? mEncVbvDelay->value : 0;
 }
 
 int32_t OpenC2Interface::getEncBaseLayerPid() const {
+    auto lk = lock();
     return mEncBaseLayerPid ? mEncBaseLayerPid->value : 0;
 }
 
 int32_t OpenC2Interface::getLogStatsDelayMs() const {
+    auto lk = lock();
     return mLogStatsDelay ? mLogStatsDelay->value : 0;
 }
 

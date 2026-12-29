@@ -17,8 +17,6 @@
 #include <mutex>
 #include <unordered_map>
 
-#include "OpenC2Debug.h"
-
 namespace openc2 {
 
 // Includes a CPU BT.601 fallback for linear RGBA_8888 if GPU C2D is unavailable.
@@ -46,7 +44,7 @@ public:
 
     // Optional rotation in clockwise degrees (0, 90, 180, 270); applied when configured.
     void setRotation(int32_t rotationDegrees);
-    // Optional hardware C2D mirror (0=none, 1=horizontal, 2=vertical, 3=both).
+    // Optional hardware C2D mirror (bit 0 = vertical flip, bit 1 = horizontal flip; matches encoder).
     void setMirror(int32_t mirrorMode);
 
     // Enable/disable secure (protected) C2D context (no CPU mmap; uses C2D protected surface flags).

@@ -56,7 +56,7 @@ public:
 
 private:
     OpenC2Gralloc();
-    ~OpenC2Gralloc() = default;
+    ~OpenC2Gralloc();
 
     std::mutex mLock;
     void* mMapperImpl = nullptr;

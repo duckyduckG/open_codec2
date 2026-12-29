@@ -12,13 +12,9 @@
 #define LOG_TAG "OpenC2C2d"
 
 #include "OpenC2C2d.h"
-#include "OpenC2Alloc.h"
-#include "OpenC2BufferAlignment.h"
-#include "OpenC2V4l2.h"
 
 #include <dlfcn.h>
 #include <gr_priv_handle.h>
-#include <chrono>
 #include <linux/msm_kgsl.h>
 #include <linux/videodev2.h>
 #include <sys/mman.h>
@@ -26,11 +22,20 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
+
+#include "OpenC2Alloc.h"
+#include "OpenC2BufferAlignment.h"
+#include "OpenC2Debug.h"
+#include "OpenC2V4l2.h"
 
 namespace openc2 {
 
 namespace {
+
+static constexpr uint32_t kC2dSurfaceProtected = (1u << 5);  // Protected/secure surface flag
+static void* kC2dDummyHostPtr() { return reinterpret_cast<void*>(uintptr_t{0xaaaaaaaa}); }
 
 // A surface is created only when all entry points are available. Keep the
 // library loaded for the lifetime of the process, including codec teardown.
@@ -182,9 +187,10 @@ void OpenC2C2d::setRotation(int32_t rotationDegrees) {
 
 void OpenC2C2d::setMirror(int32_t mirrorMode) {
     std::lock_guard<std::mutex> lk(mLock);
+    // Bit 0 = vertical flip, bit 1 = horizontal flip (matches OpenC2Encoder::applyMirrorLocked).
     uint32_t flags = 0;
-    if (mirrorMode == 1 || mirrorMode == 3) flags |= C2D_TARGET_MIRROR_H;
-    if (mirrorMode == 2 || mirrorMode == 3) flags |= C2D_TARGET_MIRROR_V;
+    if ((mirrorMode & 1) != 0) flags |= C2D_TARGET_MIRROR_V;
+    if ((mirrorMode & 2) != 0) flags |= C2D_TARGET_MIRROR_H;
     mMirror = flags;
 }
 
@@ -232,11 +238,13 @@ void OpenC2C2d::reset() {
     mFlags = 0;
     mFullRange = false;
     mRotation = C2D_TARGET_ROTATE_0;
+    mMirror = 0;
     mV4l2OutFmt = 0;
     mSrcBufSize = 0;
     mOutputBufSize = 0;
     mSrcYSize = 0;
     mDstYSize = 0;
+    mDstPlane2Offset = 0;
 }
 
 bool OpenC2C2d::needsYuvReconfig(uint32_t width, uint32_t height, bool interlaced,

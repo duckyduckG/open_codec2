@@ -70,6 +70,7 @@ private:
     enum class State {
         STOPPED,
         RUNNING,
+        STOPPING,
         RELEASED,
     };
 
@@ -133,6 +134,8 @@ private:
     uint64_t mFlushEpoch = 0;
     bool mDrainNoEosPending = false;
     bool mDrainNoEosActive = false;
+    bool mHasPendingNonEmptyEos = false;
+    C2WorkOrdinalStruct mPendingNonEmptyEosOrdinal {};
     uint32_t mFlushDoneMask = 0;
     bool mInputConfigured = false;
     bool mUsesC2d = false;

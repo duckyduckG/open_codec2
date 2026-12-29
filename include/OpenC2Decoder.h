@@ -69,6 +69,7 @@ private:
     enum class State {
         STOPPED,
         RUNNING,
+        STOPPING,
         RELEASED,
     };
 
@@ -180,6 +181,7 @@ private:
 
     V4l2Device mV4l2;
     OpenC2C2d mDeinterlaceC2d;
+    DecodedExtradata mScratchExtradata {};
 
     bool mHwError = false;
     bool mFlushing = false;

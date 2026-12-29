@@ -188,9 +188,10 @@ c2_status_t OpenC2Decoder::start() {
 c2_status_t OpenC2Decoder::stop() {
     {
         std::lock_guard<std::mutex> lk(mLock);
-        if (mState == State::RELEASED || mState == State::STOPPED) {
+        if (mState != State::RUNNING) {
             return C2_BAD_STATE;
         }
+        mState = State::STOPPING;
         mWorkerStop = true;
         notifyWorkerLocked();
         mFlushCv.notify_all();
@@ -223,7 +224,8 @@ c2_status_t OpenC2Decoder::stop() {
 c2_status_t OpenC2Decoder::reset() {
     {
         std::lock_guard<std::mutex> lk(mLock);
-        if (mState == State::RELEASED) return C2_BAD_STATE;
+        if (mState == State::RELEASED || mState == State::STOPPING) return C2_BAD_STATE;
+        mState = State::STOPPING;
         mWorkerStop = true;
         notifyWorkerLocked();
         mFlushCv.notify_all();
@@ -259,6 +261,8 @@ c2_status_t OpenC2Decoder::release() {
     {
         std::lock_guard<std::mutex> lk(mLock);
         if (mState == State::RELEASED) return C2_OK;
+        if (mState == State::STOPPING) return C2_BAD_STATE;
+        mState = State::STOPPING;
         mWorkerStop = true;
         notifyWorkerLocked();
         mFlushCv.notify_all();
@@ -412,6 +416,14 @@ c2_status_t OpenC2Decoder::flush_sm(
                 return C2_CORRUPTED;
             }
         }
+    }
+
+    // Release temporary staging allocations across seeks/flushes to reduce idle RSS.
+    for (auto& s : mOutputSlots) {
+        if (!s.inUseByDriver) s.stagingInput.reset();
+    }
+    for (auto& s : mCaptureSlots) {
+        if (!s.inUseByDriver) s.stagingCapture.reset();
     }
 
     auto collect = [&](std::unique_ptr<C2Work> w) {
@@ -623,7 +635,15 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                              (ev.planes[0].bytesused > 0) && (block != nullptr);
 
         // Parse Venus extradata (EXTRADATA_DEFAULT enabled).
-        DecodedExtradata ed {};
+        // Reuse mScratchExtradata while preserving vector capacity across frames.
+        auto hdr10PlusBuf = std::move(mScratchExtradata.hdr10Plus);
+        auto hdrHistBuf = std::move(mScratchExtradata.hdrHistogram);
+        hdr10PlusBuf.clear();
+        hdrHistBuf.clear();
+        mScratchExtradata = DecodedExtradata{};
+        mScratchExtradata.hdr10Plus = std::move(hdr10PlusBuf);
+        mScratchExtradata.hdrHistogram = std::move(hdrHistBuf);
+        DecodedExtradata& ed = mScratchExtradata;
         if (hasData && ev.numPlanes >= 2 && ev.planes[1].bytesused > 0 && slot.extradata.vaddr) {
             size_t edLen = std::min<size_t>(ev.planes[1].bytesused, slot.extradata.size);
             slot.extradata.syncStart(/*forWrite=*/false);
@@ -780,8 +800,7 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                                                   srcFd, srcSize, dstInfo.fd, nullptr, dstInfo.size);
                         lk.lock();
                         if (mFlushing || mWorkerStop || mHwError || mInReconfig ||
-                            mState != State::RUNNING || poolEpoch != mPoolEpoch ||
-                            mRequestedPoolId != mIntfHelper->getOutputPoolId()) {
+                            mState != State::RUNNING) {
                             if (ev.index < mCaptureSlots.size()) {
                                 mCaptureSlots[ev.index].inUseByDriver = false;
                             }
@@ -790,7 +809,12 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                             notifyWorkerLocked();
                             return;
                         }
-                        if (c2dOk) {
+                        if (poolEpoch != mPoolEpoch ||
+                            mRequestedPoolId != mIntfHelper->getOutputPoolId()) {
+                            // Pool switched mid-frame: fall through so C2Work retires with
+                            // FLAG_DROP_FRAME and any attached EOS is still delivered.
+                            stagingTransferFailed = true;
+                        } else if (c2dOk) {
                             stagingTransferFailed = false;
                             if (isInt) frameInterlaced = false;
                         } else {
@@ -876,13 +900,19 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                     }
                     lk.lock();
                     if (mFlushing || mWorkerStop || mHwError || mInReconfig ||
-                        mState != State::RUNNING || poolEpoch != mPoolEpoch ||
-                        pool != mBlockPool ||
-                        mRequestedPoolId != mIntfHelper->getOutputPoolId()) {
+                        mState != State::RUNNING) {
                         if (origImported) OpenC2Gralloc::Get().freeImportedBuffer(origImported);
                         if (mFlushing) mFlushCv.notify_all();
                         notifyWorkerLocked();
                         return;
+                    }
+                    if (poolEpoch != mPoolEpoch || pool != mBlockPool ||
+                        mRequestedPoolId != mIntfHelper->getOutputPoolId()) {
+                        // Pool switched mid-frame: abort deinterlace and fall through so the
+                        // matched C2Work retires cleanly with FLAG_DROP_FRAME and EOS is preserved.
+                        dstBlock.reset();
+                        fst = C2_CANCELED;
+                        break;
                     }
                     if (fst == C2_DUPLICATE) continue;
                     if (fst != C2_OK || !dstBlock) break;
@@ -1207,6 +1237,11 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
 
                     work->workletsProcessed = 1u;
                     work->result = C2_OK;
+                    if (!isEos && (work->input.flags & C2FrameData::FLAG_END_OF_STREAM)) {
+                        // Trailing 0-byte LAST/EOS CAPTURE buffer will finish this ordinal.
+                        worklet->output.flags = static_cast<C2FrameData::flags_t>(
+                            worklet->output.flags | C2FrameData::FLAG_INCOMPLETE);
+                    }
                     doneList.push_back(std::move(work));
                     listener = mListener;
                     }
@@ -2772,13 +2807,24 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
         mInFlightOrder.push_back(workKey);
 
         // Pass exact offset and size (preserves Widevine subsample size in secure playback).
-        bool qOk = mV4l2.qBufOutput(freeIdx, qFd, qOff, size, qAlloc, tsUs, v4l2Flags, tag1);
-        if (qOk && !mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) {
-            qOk = mV4l2.streamOn(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
-        }
-
-        if (qOk) mDebug.input();
-        if (!qOk) {
+        const bool qOk = mV4l2.qBufOutput(freeIdx, qFd, qOff, size, qAlloc, tsUs, v4l2Flags, tag1);
+        if (qOk) {
+            bool streamOk = true;
+            if (!mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) {
+                streamOk = mV4l2.streamOn(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+            }
+            if (!streamOk) {
+                // Buffer is already queued in kernel VB2; do not release slot/dmabuf here.
+                lk.unlock();
+                onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
+                lk.lock();
+                return;
+            }
+            mDebug.input();
+        } else {
+            if (isEos) {
+                mHasPendingNonEmptyEos = false;
+            }
             mTagToFrameIndex.erase(tag1);
             std::unique_ptr<C2Work> failedWork;
             auto it = mInFlightWork.find(workKey);
@@ -2795,7 +2841,7 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
             slot.inUseByDriver = false;
 
             if (failedWork && mListener) {
-                if (failedWork->worklets.empty()) failedWork->worklets.emplace_back(new C2Worklet());
+                if (failedWork->worklets.empty()) failedWork->worklets.emplace_back(std::make_unique<C2Worklet>());
                 failedWork->worklets.front()->output.ordinal = failedWork->input.ordinal;
                 failedWork->workletsProcessed = 1u;
                 failedWork->result = C2_CORRUPTED;

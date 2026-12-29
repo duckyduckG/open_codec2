@@ -37,8 +37,8 @@ namespace openc2 {
 
 namespace {
 
-static constexpr uint32_t kDefaultEncInSlots = 8;
-static constexpr uint32_t kDefaultEncOutSlots = 8;
+static constexpr uint32_t kDefaultEncInSlots = 6;
+static constexpr uint32_t kDefaultEncOutSlots = 4;
 static constexpr int kFlushTimeoutMs = 2000;
 
 static bool IsValidBlur(int32_t value, uint32_t width, uint32_t height) {
@@ -429,9 +429,10 @@ void OpenC2Encoder::flushBeforeStopLocked(std::unique_lock<std::mutex>& lk) {
 c2_status_t OpenC2Encoder::stop() {
     {
         std::lock_guard<std::mutex> lk(mLock);
-        if (mState == State::RELEASED || mState == State::STOPPED) {
+        if (mState != State::RUNNING) {
             return C2_BAD_STATE;
         }
+        mState = State::STOPPING;
         mWorkerStop = true;
         notifyWorkerLocked();
         mFlushCv.notify_all();
@@ -459,7 +460,8 @@ c2_status_t OpenC2Encoder::stop() {
 c2_status_t OpenC2Encoder::reset() {
     {
         std::lock_guard<std::mutex> lk(mLock);
-        if (mState == State::RELEASED) return C2_BAD_STATE;
+        if (mState == State::RELEASED || mState == State::STOPPING) return C2_BAD_STATE;
+        mState = State::STOPPING;
         mWorkerStop = true;
         notifyWorkerLocked();
         mFlushCv.notify_all();
@@ -487,6 +489,8 @@ c2_status_t OpenC2Encoder::release() {
     {
         std::lock_guard<std::mutex> lk(mLock);
         if (mState == State::RELEASED) return C2_OK;
+        if (mState == State::STOPPING) return C2_BAD_STATE;
+        mState = State::STOPPING;
         mWorkerStop = true;
         notifyWorkerLocked();
         mFlushCv.notify_all();
@@ -686,13 +690,18 @@ void OpenC2Encoder::onV4l2OutputDq(const V4l2DqBufEvent& ev) {
         slot.heldC2Buf.reset();
         slot.inUseByDriver = false;
 
-        // Release input C2Buffer from in-flight work on OUTPUT DQBUF
-        for (auto& w : mInFlightWork) {
-            if (w->input.ordinal.frameIndex.peeku() == frameIdx ||
-                static_cast<int64_t>(w->input.ordinal.timestamp.peeku()) == tsUs) {
-                w->input.buffers.clear();
-                break;
+        // Release input C2Buffer from in-flight work on OUTPUT DQBUF (match frameIndex first).
+        auto findInFlight = [&]() {
+            for (auto it = mInFlightWork.begin(); it != mInFlightWork.end(); ++it) {
+                if ((*it)->input.ordinal.frameIndex.peeku() == frameIdx) return it;
             }
+            for (auto it = mInFlightWork.begin(); it != mInFlightWork.end(); ++it) {
+                if (static_cast<int64_t>((*it)->input.ordinal.timestamp.peeku()) == tsUs) return it;
+            }
+            return mInFlightWork.end();
+        };
+        if (auto it = findInFlight(); it != mInFlightWork.end()) {
+            (*it)->input.buffers.clear();
         }
         // Wake up workerLoop immediately so it can pump the next pending frame into this free slot
         notifyWorkerLocked();
@@ -703,20 +712,16 @@ void OpenC2Encoder::onV4l2OutputDq(const V4l2DqBufEvent& ev) {
                                           V4L2_BUF_FLAG_DATA_CORRUPT |
                                           V4L2_BUF_FLAG_INPUT_UNSUPPORTED)) != 0;
         if (dropped && !mFlushing && !mWorkerStop && mState == State::RUNNING) {
-            for (auto it = mInFlightWork.begin(); it != mInFlightWork.end(); ++it) {
-                if ((*it)->input.ordinal.frameIndex.peeku() == frameIdx ||
-                    static_cast<int64_t>((*it)->input.ordinal.timestamp.peeku()) == tsUs) {
-                    auto w = std::move(*it);
-                    mInFlightWork.erase(it);
-                    if (w->worklets.empty()) w->worklets.emplace_back(new C2Worklet());
-                    w->worklets.front()->output.ordinal = w->input.ordinal;
-                    w->worklets.front()->output.flags = C2FrameData::FLAG_DROP_FRAME;
-                    w->workletsProcessed = 1u;
-                    w->result = C2_OK;
-                    doneList.push_back(std::move(w));
-                    listener = mListener;
-                    break;
-                }
+            if (auto it = findInFlight(); it != mInFlightWork.end()) {
+                auto w = std::move(*it);
+                mInFlightWork.erase(it);
+                if (w->worklets.empty()) w->worklets.emplace_back(std::make_unique<C2Worklet>());
+                w->worklets.front()->output.ordinal = w->input.ordinal;
+                w->worklets.front()->output.flags = C2FrameData::FLAG_DROP_FRAME;
+                w->workletsProcessed = 1u;
+                w->result = C2_OK;
+                doneList.push_back(std::move(w));
+                listener = mListener;
             }
         }
         if (mFlushing) mFlushCv.notify_all();
@@ -917,12 +922,20 @@ void OpenC2Encoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                 }
 
                 if (work) {
-                    if (work->worklets.empty()) work->worklets.emplace_back(new C2Worklet());
+                    if (work->worklets.empty()) work->worklets.emplace_back(std::make_unique<C2Worklet>());
                     auto& worklet = work->worklets.front();
                     worklet->output.ordinal = work->input.ordinal;
                     uint32_t outFlags = heicIntermediateTile ? C2FrameData::FLAG_INCOMPLETE : 0u;
                     if (isEos && !mDrainNoEosActive && mInFlightWork.empty()) {
                         outFlags |= C2FrameData::FLAG_END_OF_STREAM;
+                        mHasPendingNonEmptyEos = false;
+                    } else if (!isEos && !heicIntermediateTile &&
+                               (work->input.flags & C2FrameData::FLAG_END_OF_STREAM)) {
+                        // Data frame arrived before trailing 0-byte LAST/EOS buffer; mark
+                        // incomplete so the trailing EOS buffer completes this ordinal cleanly.
+                        outFlags |= C2FrameData::FLAG_INCOMPLETE;
+                        mHasPendingNonEmptyEos = true;
+                        mPendingNonEmptyEosOrdinal = work->input.ordinal;
                     }
                     worklet->output.flags = static_cast<C2FrameData::flags_t>(outFlags);
 
@@ -1033,19 +1046,33 @@ void OpenC2Encoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                 if (isEos) {
                     const bool wasNoEosDrain = mDrainNoEosActive;
                     mDrainNoEosActive = false;
+                    bool deliveredEos = false;
                     while (!mInFlightWork.empty()) {
                         auto orphan = std::move(mInFlightWork.front());
                         mInFlightWork.pop_front();
                         bool isFinal = mInFlightWork.empty();
-                        if (orphan->worklets.empty()) orphan->worklets.emplace_back(new C2Worklet());
+                        if (orphan->worklets.empty()) orphan->worklets.emplace_back(std::make_unique<C2Worklet>());
                         orphan->worklets.front()->output.ordinal = orphan->input.ordinal;
                         orphan->worklets.front()->output.flags =
                             (isFinal && !wasNoEosDrain)
                                 ? C2FrameData::FLAG_END_OF_STREAM
                                 : C2FrameData::FLAG_DROP_FRAME;
+                        if (isFinal && !wasNoEosDrain) deliveredEos = true;
                         orphan->workletsProcessed = 1u;
                         orphan->result = C2_OK;
                         doneList.push_back(std::move(orphan));
+                        listener = mListener;
+                    }
+                    if (!wasNoEosDrain && !deliveredEos && mHasPendingNonEmptyEos) {
+                        mHasPendingNonEmptyEos = false;
+                        auto eosW = std::make_unique<C2Work>();
+                        eosW->input.ordinal = mPendingNonEmptyEosOrdinal;
+                        eosW->worklets.emplace_back(std::make_unique<C2Worklet>());
+                        eosW->worklets.front()->output.ordinal = mPendingNonEmptyEosOrdinal;
+                        eosW->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
+                        eosW->workletsProcessed = 1u;
+                        eosW->result = C2_OK;
+                        doneList.push_back(std::move(eosW));
                         listener = mListener;
                     }
                     if (wasNoEosDrain) {
@@ -1941,6 +1968,7 @@ c2_status_t OpenC2Encoder::pumpSecureCaptureSlotsLocked(std::unique_lock<std::mu
         if (mFlushing || mWorkerStop || mHwError) return C2_OK;
         if (mCaptureSlots[i].inUseByDriver || mCaptureSlots[i].secureBlock) continue;
 
+        const uint64_t flushEpoch = mFlushEpoch;
         lk.unlock();
         std::shared_ptr<C2LinearBlock> blk;
         C2Fence fetchFence;
@@ -1950,7 +1978,12 @@ c2_status_t OpenC2Encoder::pumpSecureCaptureSlotsLocked(std::unique_lock<std::mu
         }
         lk.lock();
 
-        if (mFlushing || mWorkerStop || mHwError || i >= mCaptureSlots.size()) return C2_OK;
+        if (mFlushing || flushEpoch != mFlushEpoch || pool != mBlockPool ||
+            mWorkerStop || mHwError || mState != State::RUNNING ||
+            i >= mCaptureSlots.size()) {
+            return C2_OK;
+        }
+        if (mCaptureSlots[i].inUseByDriver || mCaptureSlots[i].secureBlock) continue;
         if (st != C2_OK || !blk) {
             return (st == C2_BLOCKING || st == C2_TIMED_OUT) ? C2_BLOCKING : C2_NO_MEMORY;
         }
@@ -2013,9 +2046,11 @@ void OpenC2Encoder::applyDynamicConfigsLocked() {
         mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_CVP_FRAME_RATE, cvpSkip)) {
         mLastCvpSkipRatio = cvpSkip;
     }
-    uint32_t br = mIntfHelper->getBitrate();
+    const uint32_t br = mIntfHelper->getBitrate();
     if (!mUsesConstantQuality && br != mLastBitrate && br > 0) {
-        if (mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE, static_cast<int32_t>(br))) {
+        const int32_t clampedBr = static_cast<int32_t>(
+            std::min<uint32_t>(br, static_cast<uint32_t>(std::numeric_limits<int32_t>::max())));
+        if (mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE, clampedBr)) {
             mLastBitrate = br;
         }
     }
@@ -2080,12 +2115,10 @@ void OpenC2Encoder::teardownV4l2Locked(std::unique_lock<std::mutex>&) {
     mCaptureSlots.clear();
 
     mInputConfigured = false;
-    mUsesC2d = false;
-    mUsesYv12 = false;
-    mC2d.reset();
     mCaptureStreamingStarted = false;
     mDrainNoEosPending = false;
     mDrainNoEosActive = false;
+    mHasPendingNonEmptyEos = false;
 }
 
 bool OpenC2Encoder::ensureBlockPoolLocked() {
@@ -2556,7 +2589,13 @@ void OpenC2Encoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
                   mDesc.c2Name.c_str(), static_cast<long long>(tsUs));
         }
         if (qOk && !mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) {
-            qOk = mV4l2.streamOn(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+            if (!mV4l2.streamOn(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) {
+                // Buffer is already queued in kernel VB2; do not release slot/dmabuf here.
+                lk.unlock();
+                onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
+                lk.lock();
+                return;
+            }
         }
 
         // The first secure input configures the port. Prime CAPTURE before

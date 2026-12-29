@@ -175,10 +175,13 @@ private:
     }
 #else
     static C2R SetIonUsage(bool mayBlock __unused, C2P<C2StoreIonUsageInfo>& me) {
-        bool isSecure = (me.v.usage & (C2MemoryUsage::READ_PROTECTED |
-                                       C2MemoryUsage::WRITE_PROTECTED)) != 0;
+        const bool isSecure = (me.v.usage & (C2MemoryUsage::READ_PROTECTED |
+                                             C2MemoryUsage::WRITE_PROTECTED)) != 0;
+        const bool cpuAccess = (me.v.usage & (C2MemoryUsage::CPU_READ |
+                                              C2MemoryUsage::CPU_WRITE)) != 0;
         me.set().heapMask = isSecure ? kIonHeapSecure : kIonHeapSystem;
-        me.set().allocFlags = isSecure ? kIonFlagsSecureInput : kIonFlagsCached;
+        me.set().allocFlags = isSecure ? kIonFlagsSecureInput
+                                       : (cpuAccess ? kIonFlagsCached : 0u);
         me.set().minAlignment = kIonAlign;
         return C2R::Ok();
     }

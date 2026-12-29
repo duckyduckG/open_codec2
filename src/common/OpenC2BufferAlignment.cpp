@@ -11,7 +11,11 @@
 
 #include "OpenC2BufferAlignment.h"
 #include "OpenC2Platform.h"
+#ifdef OPENC2_MAINLINE
+#include "uapi/mainline/venus_media_info.h"
+#else
 #include "uapi/msm_media_info.h"
+#endif
 
 #include <dlfcn.h>
 
@@ -21,10 +25,15 @@ namespace {
 uint32_t mediaFormat(Packing packing) {
     switch (packing) {
         case Packing::Venus:
+#ifdef OPENC2_MAINLINE
+            // Mainline Linux qcom-venus always aligns linear NV12 to 128x32.
+            return COLOR_FMT_NV12_128;
+#else
             // Select legacy 128x32 or default 512x512 linear Venus alignment at runtime.
             return OpenC2Platform::IsLegacyVenusLayout()
                     ? COLOR_FMT_NV12_128
                     : COLOR_FMT_NV12_512;
+#endif
         case Packing::Ubwc:
             return COLOR_FMT_NV12_UBWC;
         case Packing::Tp10Ubwc:
@@ -53,10 +62,10 @@ constexpr uint32_t roundUp(uint32_t value, uint32_t alignment) {
 void queryAdrenoRgba(uint32_t width, uint32_t height, uint32_t& pixels, uint32_t& rows) {
     using Query = void (*)(int, int, int, int, int, int, int, int, int*, int*);
     static const Query query = []() -> Query {
-        void* lib = dlopen("libadreno_utils.so", RTLD_NOW | RTLD_LOCAL);
+        void* lib = ::dlopen("libadreno_utils.so", RTLD_NOW | RTLD_LOCAL);
         if (!lib) return nullptr;
         auto fn = reinterpret_cast<Query>(dlsym(lib, "compute_fmt_aligned_width_and_height"));
-        if (!fn) dlclose(lib);
+        if (!fn) ::dlclose(lib);
         return fn;
     }();
     if (!query) return;

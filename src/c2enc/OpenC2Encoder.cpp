@@ -49,7 +49,19 @@ static bool IsValidBlur(int32_t value, uint32_t width, uint32_t height) {
     return w > 0 && h > 0 && w <= width && h <= height;
 }
 
-static int32_t C2BitrateModeToV4l2(uint32_t mode, int32_t vendorMode, bool isCq) {
+static int32_t C2BitrateModeToV4l2(uint32_t mode, int32_t vendorMode, bool isCq, bool isMainline) {
+    if (isMainline) {
+        // Upstream Linux V4L2 bitrate modes: VBR=0, CBR=1, CQ=2.
+        if (isCq) return kMainlineBitrateModeCq;
+        if (mode == C2Config::BITRATE_CONST || mode == C2Config::BITRATE_CONST_SKIP_ALLOWED) {
+            return kMainlineBitrateModeCbr;
+        }
+        return kMainlineBitrateModeVbr;
+    }
+#ifdef OPENC2_MAINLINE
+    (void)vendorMode;
+    return isCq ? kMainlineBitrateModeCq : kMainlineBitrateModeVbr;
+#else
     if (isCq) {
         return V4L2_MPEG_VIDEO_BITRATE_MODE_CQ;
     }
@@ -74,6 +86,7 @@ static int32_t C2BitrateModeToV4l2(uint32_t mode, int32_t vendorMode, bool isCq)
         default:
             return V4L2_MPEG_VIDEO_BITRATE_MODE_VBR;
     }
+#endif
 }
 
 static int32_t C2AvcProfileToV4l2(uint32_t profile) {
@@ -416,7 +429,9 @@ void OpenC2Encoder::flushBeforeStopLocked(std::unique_lock<std::mutex>& lk) {
                 mDesc.c2Name.c_str(), static_cast<unsigned long long>(mFlushEpoch),
                 mInFlightWork.size(), mPendingWork.size());
     constexpr uint32_t expected = V4L2_CMD_FLUSH_OUTPUT | V4L2_CMD_FLUSH_CAPTURE;
-    if (mV4l2.flush(expected)) {
+    if (mV4l2.isMainlineVenus()) {
+        (void)mV4l2.flush(expected);
+    } else if (mV4l2.flush(expected)) {
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         mFlushCv.wait_until(lk, deadline, [&] {
             return mHwError ||
@@ -557,6 +572,62 @@ c2_status_t OpenC2Encoder::flush_sm(
     };
 
     if (outWasStreaming && capWasStreaming) {
+        if (mV4l2.isMainlineVenus()) {
+            // Mainline qcom-venus flushes synchronously via STREAMOFF (no V4L2_CMD_FLUSH event).
+            const bool outputStopped = mV4l2.streamOff(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+            const bool captureStopped = mV4l2.streamOff(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+            if (!outputStopped || !captureStopped) {
+                mFlushing = false;
+                lk.unlock();
+                onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
+                return C2_CORRUPTED;
+            }
+            for (auto& s : mOutputSlots) {
+                if (s.importedHandle) {
+                    OpenC2Gralloc::Get().freeImportedBuffer(s.importedHandle);
+                    s.importedHandle = nullptr;
+                }
+                s.heldC2Buf.reset();
+                s.inUseByDriver = false;
+                s.assignedInode = 0;
+            }
+            for (auto& s : mCaptureSlots) {
+                s.secureBlock.reset();
+                s.dmabufFd = -1;
+                s.allocSize = 0;
+                s.inUseByDriver = false;
+            }
+            // Mainline venus_helper_vb2_stop_streaming() calls hfi_session_deinit();
+            // re-issue REQBUFS(0) + REQBUFS(N) so venc_queue_setup() calls venc_init_session()
+            // before STREAMON.
+            uint32_t actualCap = 0;
+            if (!mV4l2.reqBufs(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 0) ||
+                !mV4l2.reqBufs(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, mCaptureBufCount, &actualCap) ||
+                actualCap == 0) {
+                mFlushing = false;
+                lk.unlock();
+                onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
+                return C2_CORRUPTED;
+            }
+            if (mInputConfigured && mOutputBufCount > 0) {
+                uint32_t actualIn = 0;
+                if (!mV4l2.reqBufs(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 0) ||
+                    !mV4l2.reqBufs(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, mOutputBufCount, &actualIn) ||
+                    actualIn == 0) {
+                    mFlushing = false;
+                    lk.unlock();
+                    onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
+                    return C2_CORRUPTED;
+                }
+            }
+            if (!queueAllNonSecureCaptureSlotsLocked() ||
+                !mV4l2.streamOn(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) {
+                mFlushing = false;
+                lk.unlock();
+                onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
+                return C2_CORRUPTED;
+            }
+        } else {
         // msm_vidc only transitions Venus FW to START state once BOTH ports
         // have called STREAMON. Skip V4L2_CMD_FLUSH if only one port has streamed on.
         constexpr uint32_t expected = V4L2_CMD_FLUSH_OUTPUT | V4L2_CMD_FLUSH_CAPTURE;
@@ -611,6 +682,7 @@ c2_status_t OpenC2Encoder::flush_sm(
             } else {
                 mCaptureStreamingStarted = false;
             }
+        }
         }
     } else if (anySlotInDriver()) {
         // Wait for any unlocked conversion holding a slot reservation before STREAMON.
@@ -1132,6 +1204,14 @@ void OpenC2Encoder::onV4l2FatalError(uint32_t eventType) {
 // --- Hardware Initialization & Configuration ---
 
 void OpenC2Encoder::applyColorAspectsLocked(const C2ColorAspectsStruct& ca) {
+#ifdef OPENC2_MAINLINE
+    (void)ca;
+    return;
+#else
+    if (mV4l2.isMainlineVenus()) {
+        // Mainline qcom-venus receives colorimetry in v4l2_pix_format_mplane during S_FMT.
+        return;
+    }
     if (ca.primaries != C2Color::PRIMARIES_UNSPECIFIED) {
         mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_COLOR_SPACE,
                       OpenC2ColorUtils::C2PrimariesToIso(ca.primaries));
@@ -1148,6 +1228,7 @@ void OpenC2Encoder::applyColorAspectsLocked(const C2ColorAspectsStruct& ca) {
         mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_MATRIX_COEFFS,
                       OpenC2ColorUtils::C2MatrixToIso(ca.matrix));
     }
+#endif
 }
 
 bool OpenC2Encoder::initV4l2Locked() {
@@ -1156,10 +1237,17 @@ bool OpenC2Encoder::initV4l2Locked() {
     }
 
     if (mDesc.isSecure) {
+        if (mV4l2.isMainlineVenus()) {
+            OPENC2_ERROR("[%s] Mainline qcom-venus does not support secure sessions",
+                         mDesc.c2Name.c_str());
+            return false;
+        }
+#ifndef OPENC2_MAINLINE
         if (!mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_SECURE, 1)) {
             OPENC2_ERROR("[%s] Failed to enable V4L2_CID_MPEG_VIDC_VIDEO_SECURE", mDesc.c2Name.c_str());
             return false;
         }
+#endif
     }
 
     const uint32_t width = mIntfHelper->getWidth();
@@ -1176,7 +1264,8 @@ bool OpenC2Encoder::initV4l2Locked() {
     mHeicTilesEmitted = 0u;
     uint32_t capWidth = width;
     uint32_t capHeight = height;
-    if (mDesc.codecType == CodecType::HEIC) {
+#ifndef OPENC2_MAINLINE
+    if (mDesc.codecType == CodecType::HEIC && !mV4l2.isMainlineVenus()) {
         if (!mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_IMG_GRID_SIZE, 1)) {
             OPENC2_ERROR("[%s] Failed to enable HEIC grid mode", mDesc.c2Name.c_str());
             return false;
@@ -1189,6 +1278,7 @@ bool OpenC2Encoder::initV4l2Locked() {
         const uint32_t calcRows = (height + tileH - 1u) / tileH;
         mHeicTilesPerFrame = std::max<uint32_t>(1u, calcCols * calcRows);
     }
+#endif
 
     // 1. Configure compressed CAPTURE_MPLANE (bitstream output)
     struct v4l2_format capFmt {};
@@ -1205,64 +1295,110 @@ bool OpenC2Encoder::initV4l2Locked() {
     // Venus requires V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE = 1
     // for CQ mode as well as CBR/VBR.
     const HardwareCaps hwCaps = ProbeHardwareCaps(mDesc.kind, mDesc.codecType, mDesc.isSecure);
+    mMinBitrate = std::max<uint32_t>(1u, hwCaps.minBitrate);
+    mMaxBitrate = hwCaps.maxBitrate > 0 ? hwCaps.maxBitrate
+                                        : static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
     const bool codecSupportsCq =
         (mDesc.codecType == CodecType::HEVC || mDesc.codecType == CodecType::HEIC);
-    mUsesConstantQuality = mDesc.isCqMode ||
-                      (codecSupportsCq && bitrateMode == C2Config::BITRATE_IGNORE);
+    const bool isMainline = mV4l2.isMainlineVenus();
+    mUsesConstantQuality = !isMainline &&
+                           (mDesc.isCqMode ||
+                            (codecSupportsCq && bitrateMode == C2Config::BITRATE_IGNORE));
     mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
     const int32_t rateMode = C2BitrateModeToV4l2(
-        bitrateMode, mIntfHelper->getEncBitrateModeExt(), mUsesConstantQuality);
+        bitrateMode, mIntfHelper->getEncBitrateModeExt(), mUsesConstantQuality, isMainline);
     if (!mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, rateMode)) {
         OPENC2_ERROR("[%s] Failed to set bitrate mode %d", mDesc.c2Name.c_str(), rateMode);
         return false;
     }
+    if (isMainline) {
+        const int32_t skipMode = (bitrateMode == C2Config::BITRATE_CONST_SKIP_ALLOWED)
+                                     ? V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_BUF_LIMIT
+                                     : V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED;
+        mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE, skipMode);
+    }
     if (mUsesConstantQuality) {
         const int32_t quality = static_cast<int32_t>(mIntfHelper->getQuality());
-        if (!mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_COMPRESSION_QUALITY, quality)) {
+#ifdef OPENC2_MAINLINE
+        const uint32_t cqCid = V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY;
+#else
+        const uint32_t cqCid = isMainline ? V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY
+                                          : V4L2_CID_MPEG_VIDC_COMPRESSION_QUALITY;
+#endif
+        if (!mV4l2.setCtrl(cqCid, quality)) {
             OPENC2_ERROR("[%s] Failed to set compression quality %d", mDesc.c2Name.c_str(), quality);
             return false;
         }
     } else {
-        if (!mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE, static_cast<int32_t>(bitrate))) {
-            OPENC2_ERROR("[%s] Failed to set initial bitrate %u", mDesc.c2Name.c_str(), bitrate);
+        const uint32_t clampedBr = std::clamp<uint32_t>(bitrate, mMinBitrate, mMaxBitrate);
+        if (!mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE, static_cast<int32_t>(clampedBr))) {
+            OPENC2_ERROR("[%s] Failed to set initial bitrate %u", mDesc.c2Name.c_str(), clampedBr);
             return false;
+        }
+        if (isMainline) {
+            // venc_ctrl_init() defaults bitrate_peak to 2 Mbps and sends it as
+            // HFI_PROPERTY_CONFIG_VENC_MAX_BITRATE; raise it to match target bitrate.
+            const uint32_t peakBr =
+                (rateMode == kMainlineBitrateModeCbr)
+                    ? clampedBr
+                    : std::min<uint32_t>(mMaxBitrate,
+                                         clampedBr <= (mMaxBitrate / 2u) ? (clampedBr * 2u)
+                                                                         : mMaxBitrate);
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, static_cast<int32_t>(peakBr));
         }
     }
 
     int32_t minI = 0, maxI = 0, minP = 0, maxP = 0, minB = 0, maxB = 0;
     if (mIntfHelper->getQpBounds(&minI, &maxI, &minP, &maxP, &minB, &maxB)) {
-        // Pack per-frame-type QP bounds as I | (P << 8) | (B << 16)
-        // in V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP / MAX_QP uniformly across codecs.
         const int32_t loI = std::clamp(minI, hwCaps.minQp, hwCaps.maxQp);
         const int32_t hiI = std::clamp(maxI, loI, hwCaps.maxQp);
         const int32_t loP = std::clamp(minP, hwCaps.minQp, hwCaps.maxQp);
         const int32_t hiP = std::clamp(maxP, loP, hwCaps.maxQp);
         const int32_t loB = std::clamp(minB, hwCaps.minQp, hwCaps.maxQp);
         const int32_t hiB = std::clamp(maxB, loB, hwCaps.maxQp);
-        const int32_t minPacked = loI | (loP << 8) | (loB << 16);
-        const int32_t maxPacked = hiI | (hiP << 8) | (hiB << 16);
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, minPacked);
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, maxPacked);
+        if (isMainline) {
+            if (mDesc.codecType == CodecType::AVC) {
+                mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_H264_MIN_QP, loI);
+                mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_H264_MAX_QP, hiI);
+            } else if (mDesc.codecType == CodecType::HEVC || mDesc.codecType == CodecType::HEIC) {
+                mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, loI);
+                mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, hiI);
+            } else if (mDesc.codecType == CodecType::VP8) {
+                mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_VPX_MIN_QP, loI);
+                mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_VPX_MAX_QP, hiI);
+            }
+        } else {
+            // Pack per-frame-type QP bounds as I | (P << 8) | (B << 16)
+            // in V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP / MAX_QP uniformly across codecs.
+            const int32_t minPacked = loI | (loP << 8) | (loB << 16);
+            const int32_t maxPacked = hiI | (hiP << 8) | (hiB << 16);
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, minPacked);
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, maxPacked);
+        }
     }
 
-    // Codec2 real-time priority: < 0 is realtime (V4L2 0), >= 0 is non-realtime (V4L2 1).
-    mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_PRIORITY, mIntfHelper->getPriority() < 0 ? 0 : 1);
-    if (mIntfHelper->getLowLatency()) {
-        // Configure encoder low-latency mode
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_LOWLATENCY_MODE, V4L2_MPEG_MSM_VIDC_ENABLE);
-    }
     mLastOperatingRate = -1.0f;
-    if (hwCaps.hasOperatingRate) {
-        const float rate = mIntfHelper->getOperatingRate();
-        mLastOperatingRate = mV4l2.setOperatingRate(rate) ? rate : 0.0f;
-    }
     mLastComplexity = -1;
-    mV4l2.getCtrl(V4L2_CID_MPEG_VIDC_VENC_COMPLEXITY, &mLastComplexity);
-    const int32_t complexity = static_cast<int32_t>(mIntfHelper->getComplexity());
-    if (mLastComplexity >= 0 && complexity != mLastComplexity &&
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VENC_COMPLEXITY, complexity)) {
-        mLastComplexity = complexity;
+#ifndef OPENC2_MAINLINE
+    if (!isMainline) {
+        // Codec2 real-time priority: < 0 is realtime (V4L2 0), >= 0 is non-realtime (V4L2 1).
+        mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_PRIORITY, mIntfHelper->getPriority() < 0 ? 0 : 1);
+        if (mIntfHelper->getLowLatency()) {
+            // Configure encoder low-latency mode
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_LOWLATENCY_MODE, V4L2_MPEG_MSM_VIDC_ENABLE);
+        }
+        if (hwCaps.hasOperatingRate) {
+            const float rate = mIntfHelper->getOperatingRate();
+            mLastOperatingRate = mV4l2.setOperatingRate(rate) ? rate : 0.0f;
+        }
+        mV4l2.getCtrl(V4L2_CID_MPEG_VIDC_VENC_COMPLEXITY, &mLastComplexity);
+        const int32_t complexity = static_cast<int32_t>(mIntfHelper->getComplexity());
+        if (mLastComplexity >= 0 && complexity != mLastComplexity &&
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VENC_COMPLEXITY, complexity)) {
+            mLastComplexity = complexity;
+        }
     }
+#endif
     mLastBitrate = mUsesConstantQuality ? 0u : bitrate;
 
     // 3. GOP / P-frames, B-frames, temporal layering, headers
@@ -1283,15 +1419,35 @@ bool OpenC2Encoder::initV4l2Locked() {
                 profile == C2Config::PROFILE_AVC_CONSTRAINED_BASELINE)) {
         bFrames = 0;
     }
-    mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, static_cast<int32_t>(pFrames));
+    if (isMainline) {
+        // Mainline venc_calc_bpframes() treats GOP_SIZE as total frames in [1, 65535]
+        // (1 = all-I) and requires (gop_size - 1) % (bFrames + 1) == 0.
+        uint32_t gopSize = (iPeriod == UINT32_MAX) ? 65535u
+                                                   : std::clamp<uint32_t>(iPeriod, 1u, 65535u);
+        if (bFrames > 0) {
+            const uint32_t step = bFrames + 1u;
+            gopSize = ((gopSize - 1u) / step) * step + 1u;
+            if (gopSize <= 1u) bFrames = 0;
+        }
+        mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, static_cast<int32_t>(gopSize));
+    } else {
+        mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, static_cast<int32_t>(pFrames));
+    }
     if (hwCaps.maxBFrames) {
         mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_B_FRAMES, static_cast<int32_t>(bFrames));
     }
     if (mDesc.codecType == CodecType::AVC || mDesc.codecType == CodecType::HEVC ||
         mDesc.codecType == CodecType::HEIC) {
         const uint32_t prependMode = mIntfHelper->getPrependHeaderMode();
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR,
-                      (prependMode == C2Config::PREPEND_HEADER_TO_NONE) ? 0 : 1);
+        if (isMainline) {
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+                          (prependMode == C2Config::PREPEND_HEADER_TO_NONE)
+                              ? V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE
+                              : V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
+        } else {
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR,
+                          (prependMode == C2Config::PREPEND_HEADER_TO_NONE) ? 0 : 1);
+        }
     }
 
     mVp8LtrCount = 0;
@@ -1299,6 +1455,17 @@ bool OpenC2Encoder::initV4l2Locked() {
     // 4. Codec-specific profile / level / tier / entropy / loop filter / Hier-P/B / SAR / slice / LTR
     auto configureHierLayers = [&](uint32_t layers, uint32_t bLayers) {
         if (layers <= 1 || layers > hwCaps.maxHierPLayers) return;
+        if (isMainline) {
+            if (mDesc.codecType == CodecType::AVC) {
+                mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_H264_HIERARCHICAL_CODING_TYPE,
+                              V4L2_MPEG_VIDEO_H264_HIERARCHICAL_CODING_P);
+                mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_H264_HIERARCHICAL_CODING_LAYER,
+                              static_cast<int32_t>(layers));
+                mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_H264_HIERARCHICAL_CODING, 1);
+            }
+            return;
+        }
+#ifndef OPENC2_MAINLINE
         // VIDC counts the base layer too. A maximum of one disables Hier-B
         // setup while the B coding type still selects the short intra-period
         // payload. Program the total before selecting that payload.
@@ -1345,6 +1512,7 @@ bool OpenC2Encoder::initV4l2Locked() {
                 }
             }
         }
+#endif
     };
 
     const uint32_t hierLayers = mIntfHelper->getTemporalLayerCount();
@@ -1375,7 +1543,11 @@ bool OpenC2Encoder::initV4l2Locked() {
                       V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_ENABLED);
         mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_ALPHA, 0);
         mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_BETA, 0);
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_VUI_TIMING_INFO, V4L2_MPEG_MSM_VIDC_ENABLE);
+#ifndef OPENC2_MAINLINE
+        if (!isMainline) {
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_VUI_TIMING_INFO, V4L2_MPEG_MSM_VIDC_ENABLE);
+        }
+#endif
         configureHierLayers(hierLayers, hierBLayers);
     } else if (mDesc.codecType == CodecType::HEVC || mDesc.codecType == CodecType::HEIC) {
         if (profile == C2Config::PROFILE_HEVC_MAIN_10 &&
@@ -1417,7 +1589,8 @@ bool OpenC2Encoder::initV4l2Locked() {
                 return false;
             }
         }
-        if (level != C2Config::LEVEL_UNUSED) {
+#ifndef OPENC2_MAINLINE
+        if (!isMainline && level != C2Config::LEVEL_UNUSED) {
             const uint32_t version = level - VendorProfileLevel::kVp8Version0;
             if (version > V4L2_MPEG_VIDC_VIDEO_VP8_VERSION_3 - V4L2_MPEG_VIDC_VIDEO_VP8_VERSION_0 ||
                 !mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_VP8_PROFILE_LEVEL,
@@ -1425,29 +1598,43 @@ bool OpenC2Encoder::initV4l2Locked() {
                 return false;
             }
         }
+#endif
         configureHierLayers(hierLayers, hierBLayers);
         const uint32_t count = std::min(mIntfHelper->getLtrCount(), hwCaps.maxLtrCount);
+#ifdef OPENC2_MAINLINE
+        const uint32_t ltrCountCid = V4L2_CID_MPEG_VIDEO_LTR_COUNT;
+#else
+        const uint32_t ltrCountCid = isMainline ? V4L2_CID_MPEG_VIDEO_LTR_COUNT
+                                                : V4L2_CID_MPEG_VIDC_VIDEO_LTRCOUNT;
+#endif
         if (count && bitrateMode == C2Config::BITRATE_CONST &&
-            mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_LTRCOUNT, count)) {
+            mV4l2.setCtrl(ltrCountCid, count)) {
             mVp8LtrCount = count;
         }
     }
 
     // Optional initial QP per frame type (qti-ext-enc-initial-qp).
-    // msm_venc uses V4L2_CID_MPEG_VIDEO_HEVC_I/P/B_FRAME_QP uniformly across codecs.
+    // msm_venc uses V4L2_CID_MPEG_VIDEO_HEVC_I/P/B_FRAME_QP uniformly across codecs;
+    // mainline qcom-venus uses codec-specific H264/HEVC controls.
     int32_t initQpI = 0, initQpP = 0, initQpB = 0;
     bool enQpI = false, enQpP = false, enQpB = false;
     if (mIntfHelper->getEncInitQp(&initQpI, &initQpP, &initQpB, &enQpI, &enQpP, &enQpB)) {
+        // Mainline venc.c reads h264_i/p/b_qp for non-HEVC codecs (AVC and VP8).
+        const bool useH264Qp = isMainline && (mDesc.codecType != CodecType::HEVC &&
+                                              mDesc.codecType != CodecType::HEIC);
         if (enQpI) {
-            mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP,
+            mV4l2.setCtrl(useH264Qp ? V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP
+                                    : V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP,
                           std::clamp(initQpI, hwCaps.minQp, hwCaps.maxQp));
         }
         if (enQpP) {
-            mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP,
+            mV4l2.setCtrl(useH264Qp ? V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP
+                                    : V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP,
                           std::clamp(initQpP, hwCaps.minQp, hwCaps.maxQp));
         }
         if (enQpB && hwCaps.maxBFrames) {
-            mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_QP,
+            mV4l2.setCtrl(useH264Qp ? V4L2_CID_MPEG_VIDEO_H264_B_FRAME_QP
+                                    : V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_QP,
                           std::clamp(initQpB, hwCaps.minQp, hwCaps.maxQp));
         }
     }
@@ -1474,7 +1661,13 @@ bool OpenC2Encoder::initV4l2Locked() {
         // Optional Long-Term Reference (LTR) frame count (matching venc_set_ltrcount)
         const uint32_t ltrCount = std::min(mIntfHelper->getLtrCount(), hwCaps.maxLtrCount);
         if (ltrCount > 0) {
-            mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_LTRCOUNT, static_cast<int32_t>(ltrCount));
+#ifdef OPENC2_MAINLINE
+            const uint32_t ltrCountCid = V4L2_CID_MPEG_VIDEO_LTR_COUNT;
+#else
+            const uint32_t ltrCountCid = isMainline ? V4L2_CID_MPEG_VIDEO_LTR_COUNT
+                                                    : V4L2_CID_MPEG_VIDC_VIDEO_LTRCOUNT;
+#endif
+            mV4l2.setCtrl(ltrCountCid, static_cast<int32_t>(ltrCount));
         }
 
         // Optional VUI Sample Aspect Ratio (matching venc_set_aspectratio)
@@ -1485,83 +1678,98 @@ bool OpenC2Encoder::initV4l2Locked() {
     }
 
     mLastHFlip = mLastVFlip = -1;
-    mV4l2.getCtrl(V4L2_CID_HFLIP, &mLastHFlip);
-    mV4l2.getCtrl(V4L2_CID_VFLIP, &mLastVFlip);
-    applyMirrorLocked();
+    mLastExternalBlur = -1;
+    mEncCvpEnabled = false;
+    mLastCvpSkipRatio = -1;
+    mEncRoiEnabled = false;
 
     const auto setOptionalControl = [this](uint32_t id, int32_t value) {
         struct v4l2_queryctrl info {};
         return mV4l2.queryCtrl(id, &info) && !(info.flags & V4L2_CTRL_FLAG_DISABLED) &&
                value >= info.minimum && value <= info.maximum && mV4l2.setCtrl(id, value);
     };
-    if (mIntfHelper->getEncNativeRecording() != 0) {
-        setOptionalControl(V4L2_CID_MPEG_VIDC_VENC_NATIVE_RECORDER, 1);
-    }
-    const int32_t boost = mIntfHelper->getEncBitrateBoost();
-    if (boost >= 0) setOptionalControl(V4L2_CID_MPEG_VIDC_VENC_BITRATE_BOOST, boost);
-    const int32_t chromaQp = mIntfHelper->getEncChromaQpOffset();
-    if (mDesc.codecType == CodecType::HEVC && chromaQp != INT32_MAX) {
-        setOptionalControl(V4L2_CID_MPEG_VIDEO_H264_CHROMA_QP_INDEX_OFFSET, chromaQp);
-    }
-    const int32_t blur = mIntfHelper->getEncBlur();
-    mLastExternalBlur = -1;
-    if (blur != 0 && IsValidBlur(blur, width, height) &&
-        setOptionalControl(V4L2_CID_MPEG_VIDC_VIDEO_BLUR_DIMENSIONS, blur) && blur != 2) {
-        mLastExternalBlur = blur;
-    }
-
-    // Superframe batching (qti-ext-enc-super-frame), VBV delay, base layer PID
-    const int32_t superFrame = mIntfHelper->getEncSuperFrame();
-    if (superFrame > 0) {
-        setOptionalControl(V4L2_CID_MPEG_VIDC_SUPERFRAME, superFrame);
-    }
     const int32_t vbvDelay = mIntfHelper->getEncVbvDelay();
     if (vbvDelay > 0) {
         setOptionalControl(V4L2_CID_MPEG_VIDEO_VBV_DELAY, vbvDelay);
     }
     const int32_t baseLayerPid = mIntfHelper->getEncBaseLayerPid();
     if (baseLayerPid > 0) {
-        setOptionalControl(V4L2_CID_MPEG_VIDC_VIDEO_BASELAYER_ID, baseLayerPid);
+#ifdef OPENC2_MAINLINE
+        setOptionalControl(V4L2_CID_MPEG_VIDEO_BASELAYER_PRIORITY_ID, baseLayerPid);
+#else
+        setOptionalControl(isMainline ? V4L2_CID_MPEG_VIDEO_BASELAYER_PRIORITY_ID
+                                      : V4L2_CID_MPEG_VIDC_VIDEO_BASELAYER_ID,
+                           baseLayerPid);
+#endif
     }
 
-    // External CVP metadata & skip ratio (qti-ext-enc-info-metadata-cvp, qti-ext-enc-cvp-skipratio)
-    mEncCvpEnabled = false;
-    mLastCvpSkipRatio = -1;
-    const int32_t cvpMeta = mIntfHelper->getEncCvpMetadata();
-    if (cvpMeta < 0) {
-        setOptionalControl(V4L2_CID_MPEG_VIDC_VENC_CVP_DISABLE, 1);
-    } else if (cvpMeta > 0) {
-        setOptionalControl(V4L2_CID_MPEG_VIDC_VENC_CVP_DISABLE, 0);
-        if (setOptionalControl(V4L2_CID_MPEG_VIDC_VIDEO_EXTRADATA, EXTRADATA_ENC_INPUT_CVP)) {
-            mEncCvpEnabled = true;
-        }
-    }
-    const int32_t cvpSkip = mIntfHelper->getEncCvpSkipRatio();
-    if (cvpSkip > 0 && setOptionalControl(V4L2_CID_MPEG_VIDC_CVP_FRAME_RATE, cvpSkip)) {
-        mLastCvpSkipRatio = cvpSkip;
-    }
+#ifndef OPENC2_MAINLINE
+    if (!isMainline) {
+        mV4l2.getCtrl(V4L2_CID_HFLIP, &mLastHFlip);
+        mV4l2.getCtrl(V4L2_CID_VFLIP, &mLastVFlip);
+        applyMirrorLocked();
 
-    // Per-frame ROI QP extradata (qti-ext-enc-roiinfo)
-    mEncRoiEnabled = false;
-    const int32_t roiInfo = mIntfHelper->getEncRoiInfo();
-    if (roiInfo != 0 && (mDesc.codecType == CodecType::AVC || mDesc.codecType == CodecType::HEVC)) {
-        const int32_t roiType = (roiInfo == 2) ? V4L2_CID_MPEG_VIDC_VIDEO_ROI_TYPE_2BYTE
-                                               : V4L2_CID_MPEG_VIDC_VIDEO_ROI_TYPE_2BIT;
-        if (setOptionalControl(V4L2_CID_MPEG_VIDC_VIDEO_ROI_TYPE, roiType) &&
-            setOptionalControl(V4L2_CID_MPEG_VIDC_VIDEO_EXTRADATA, EXTRADATA_ENC_INPUT_ROI)) {
-            mEncRoiEnabled = true;
+        if (mIntfHelper->getEncNativeRecording() != 0) {
+            setOptionalControl(V4L2_CID_MPEG_VIDC_VENC_NATIVE_RECORDER, 1);
+        }
+        const int32_t boost = mIntfHelper->getEncBitrateBoost();
+        if (boost >= 0) setOptionalControl(V4L2_CID_MPEG_VIDC_VENC_BITRATE_BOOST, boost);
+        const int32_t chromaQp = mIntfHelper->getEncChromaQpOffset();
+        if (mDesc.codecType == CodecType::HEVC && chromaQp != INT32_MAX) {
+            setOptionalControl(V4L2_CID_MPEG_VIDEO_H264_CHROMA_QP_INDEX_OFFSET, chromaQp);
+        }
+        const int32_t blur = mIntfHelper->getEncBlur();
+        if (blur != 0 && IsValidBlur(blur, width, height) &&
+            setOptionalControl(V4L2_CID_MPEG_VIDC_VIDEO_BLUR_DIMENSIONS, blur) && blur != 2) {
+            mLastExternalBlur = blur;
+        }
+
+        // Superframe batching (qti-ext-enc-super-frame)
+        const int32_t superFrame = mIntfHelper->getEncSuperFrame();
+        if (superFrame > 0) {
+            setOptionalControl(V4L2_CID_MPEG_VIDC_SUPERFRAME, superFrame);
+        }
+
+        // External CVP metadata & skip ratio (qti-ext-enc-info-metadata-cvp, qti-ext-enc-cvp-skipratio)
+        const int32_t cvpMeta = mIntfHelper->getEncCvpMetadata();
+        if (cvpMeta < 0) {
+            setOptionalControl(V4L2_CID_MPEG_VIDC_VENC_CVP_DISABLE, 1);
+        } else if (cvpMeta > 0) {
+            setOptionalControl(V4L2_CID_MPEG_VIDC_VENC_CVP_DISABLE, 0);
+            if (setOptionalControl(V4L2_CID_MPEG_VIDC_VIDEO_EXTRADATA, EXTRADATA_ENC_INPUT_CVP)) {
+                mEncCvpEnabled = true;
+            }
+        }
+        const int32_t cvpSkip = mIntfHelper->getEncCvpSkipRatio();
+        if (cvpSkip > 0 && setOptionalControl(V4L2_CID_MPEG_VIDC_CVP_FRAME_RATE, cvpSkip)) {
+            mLastCvpSkipRatio = cvpSkip;
+        }
+
+        // Per-frame ROI QP extradata (qti-ext-enc-roiinfo)
+        const int32_t roiInfo = mIntfHelper->getEncRoiInfo();
+        if (roiInfo != 0 && (mDesc.codecType == CodecType::AVC || mDesc.codecType == CodecType::HEVC)) {
+            const int32_t roiType = (roiInfo == 2) ? V4L2_CID_MPEG_VIDC_VIDEO_ROI_TYPE_2BYTE
+                                                   : V4L2_CID_MPEG_VIDC_VIDEO_ROI_TYPE_2BIT;
+            if (setOptionalControl(V4L2_CID_MPEG_VIDC_VIDEO_ROI_TYPE, roiType) &&
+                setOptionalControl(V4L2_CID_MPEG_VIDC_VIDEO_EXTRADATA, EXTRADATA_ENC_INPUT_ROI)) {
+                mEncRoiEnabled = true;
+            }
         }
     }
+#endif
 
     // 5. Rotation & input crop
-    int32_t rot = mIntfHelper->getRotation();
-    if (rot == OpenC2C2d::kRotate90 || rot == OpenC2C2d::kRotate180 ||
-        rot == OpenC2C2d::kRotate270) {
-        mV4l2.setCtrl(V4L2_CID_ROTATE, rot);
+    if (!isMainline) {
+        int32_t rot = mIntfHelper->getRotation();
+        if (rot == OpenC2C2d::kRotate90 || rot == OpenC2C2d::kRotate180 ||
+            rot == OpenC2C2d::kRotate270) {
+            mV4l2.setCtrl(V4L2_CID_ROTATE, rot);
+        }
     }
     uint32_t cl = 0, ct = 0, cw = 0, ch = 0;
-    if (mIntfHelper->getInputCrop(&cl, &ct, &cw, &ch) &&
-        (cl > 0 || ct > 0 || cw < width || ch < height)) {
+    const bool hasCustomCrop = mIntfHelper->getInputCrop(&cl, &ct, &cw, &ch) &&
+                               (cl > 0 || ct > 0 || cw < width || ch < height);
+    if (!isMainline && hasCustomCrop) {
         mV4l2.setCrop(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, cl, ct, cw, ch);
     }
 
@@ -1574,6 +1782,7 @@ bool OpenC2Encoder::initV4l2Locked() {
     }
 
     // 7. Platform tunables from system_properties.xml (gated by driver-probed control support)
+#ifndef OPENC2_MAINLINE
     const auto& cfg = OpenC2VendorXML::Get();
     if (cfg.encBitrateSavings() > 0 && hwCaps.hasBitrateSavings) {
         mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VENC_BITRATE_SAVINGS, cfg.encBitrateSavings());
@@ -1581,6 +1790,7 @@ bool OpenC2Encoder::initV4l2Locked() {
     if (cfg.encCscCustomMatrix() && hwCaps.hasVpeCscCustomMatrix) {
         mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_VPE_CSC_CUSTOM_MATRIX, 1);
     }
+#endif
 
     // 8. Color aspects & HDR10 static metadata
     mEffectiveColorAspects = mIntfHelper->getColorAspects();
@@ -1592,9 +1802,28 @@ bool OpenC2Encoder::initV4l2Locked() {
 
     mLastFrameRate = mV4l2.setFrameRate(fps) ? fps : 0.0f;
 
+    // On mainline qcom-venus, venc_queue_setup() calls venc_init_session() on the FIRST
+    // REQBUFS, locking firmware stride (out_width/out_height) and crop (width/height).
+    // Configure OUTPUT S_FMT + S_SELECTION(CROP) BEFORE REQBUFS(CAPTURE) so firmware
+    // receives the real dimensions instead of the driver's default 1280x720.
+    if (isMainline) {
+        const V4l2Colorimetry vc = OpenC2ColorUtils::ToV4l2Colorimetry(mEffectiveColorAspects);
+        if (!mV4l2.setFmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, width, height,
+                          V4L2_PIX_FMT_NV12, nullptr, &vc)) {
+            return false;
+        }
+        if (hasCustomCrop) {
+            (void)mV4l2.setCrop(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, cl, ct, cw, ch);
+        } else {
+            (void)mV4l2.setCrop(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 0, 0, width, height);
+        }
+    }
+
     // 9. Request CAPTURE_MPLANE bitstream slots
     int32_t minCap = static_cast<int32_t>(kDefaultEncOutSlots);
-    mV4l2.getCtrl(V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, &minCap);
+    if (!isMainline) {
+        mV4l2.getCtrl(V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, &minCap);
+    }
     uint32_t desiredCap = std::max<uint32_t>(kDefaultEncOutSlots, static_cast<uint32_t>(std::max<int32_t>(4, minCap)));
     uint32_t actualCap = 0;
     if (!mV4l2.reqBufs(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, desiredCap, &actualCap) ||
@@ -1668,10 +1897,12 @@ static YuvLayout mirrorLayout(uint32_t fourcc, uint32_t width, uint32_t height) 
         case V4L2_PIX_FMT_NV12:
         case V4L2_PIX_FMT_NV21:
             return yuvLayout(width, height, Packing::Venus);
+#ifndef OPENC2_MAINLINE
         case V4L2_PIX_FMT_NV12_128:
             return nv12PortLayout(width, height, PixFmt::NV12_LINEAR_FLEX);
         case V4L2_PIX_FMT_NV12_512:
             return nv12PortLayout(width, height, PixFmt::HAL_NV12_HEIF);
+#endif
         default:
             return {};
     }
@@ -1699,20 +1930,67 @@ static bool mirrorFrame(int fd, uint32_t size, uint32_t offset, const YuvLayout&
     return ok;
 }
 
+// Repack any 8-bit 4:2:0 YUV C2ConstGraphicBlock (NV12/NV21/I420/YV12 with arbitrary
+// minigbm stride/slice-height) into Venus 128x32 NV12 + 4KB tail layout.
+static bool repackYuvToVenusNv12(const C2ConstGraphicBlock& block, uint32_t width, uint32_t height,
+                                 void* dst, uint32_t dstSize) {
+    const auto out = yuvLayout(width, height, Packing::Venus);
+    if (!dst || !out.bytes || dstSize < out.bytes || ((width | height) & 1u)) return false;
+    const C2GraphicView view = block.map().get();
+    if (view.error() != C2_OK || view.width() < width || view.height() < height) return false;
+    const auto layout = view.layout();
+    if (layout.type != C2PlanarLayout::TYPE_YUV || layout.numPlanes < 3) return false;
+    const auto data = view.data();
+    const auto& pY = layout.planes[C2PlanarLayout::PLANE_Y];
+    const auto& pU = layout.planes[C2PlanarLayout::PLANE_U];
+    const auto& pV = layout.planes[C2PlanarLayout::PLANE_V];
+    if (!data[C2PlanarLayout::PLANE_Y] || !data[C2PlanarLayout::PLANE_U] ||
+        !data[C2PlanarLayout::PLANE_V] || pY.colInc != 1 || pY.bitDepth != 8) {
+        return false;
+    }
+    auto* dstY = static_cast<uint8_t*>(dst);
+    for (uint32_t r = 0; r < height; ++r) {
+        std::memcpy(dstY + static_cast<size_t>(r) * out.stride,
+                    data[C2PlanarLayout::PLANE_Y] + static_cast<int64_t>(r) * pY.rowInc, width);
+    }
+    auto* dstUV = dstY + static_cast<size_t>(out.stride) * out.yRows;
+    const uint32_t uvW = width / 2u;
+    const uint32_t uvH = height / 2u;
+    const bool semiPlanarNv12 = (pU.colInc == 2 && pV.colInc == 2 &&
+                                 data[C2PlanarLayout::PLANE_V] == data[C2PlanarLayout::PLANE_U] + 1 &&
+                                 pU.rowInc == pV.rowInc);
+    for (uint32_t r = 0; r < uvH; ++r) {
+        uint8_t* dRow = dstUV + static_cast<size_t>(r) * out.stride;
+        if (semiPlanarNv12) {
+            std::memcpy(dRow, data[C2PlanarLayout::PLANE_U] + static_cast<int64_t>(r) * pU.rowInc,
+                        width);
+        } else {
+            const uint8_t* sU = data[C2PlanarLayout::PLANE_U] + static_cast<int64_t>(r) * pU.rowInc;
+            const uint8_t* sV = data[C2PlanarLayout::PLANE_V] + static_cast<int64_t>(r) * pV.rowInc;
+            for (uint32_t c = 0; c < uvW; ++c) {
+                dRow[c * 2u] = sU[static_cast<int64_t>(c) * pU.colInc];
+                dRow[c * 2u + 1u] = sV[static_cast<int64_t>(c) * pV.colInc];
+            }
+        }
+    }
+    return true;
+}
+
 // Imported encoder inputs bypass the decoder block pool. Validate their actual
 // storage before QBUF, including buffers arriving after the first configuration.
 static bool inputFits(const GraphicHandleInfo& info, uint32_t width, uint32_t height,
-                      uint32_t fourcc) {
+                      uint32_t fourcc, bool isMainline) {
     if (info.offset >= info.size || !width || !height ||
         (info.width && info.width < width) || (info.height && info.height < height)) {
         return false;
     }
     const uint32_t available = info.size - info.offset;
+    const uint32_t srcStride = info.stride ? info.stride : info.width;
     if (info.format == PixFmt::HAL_YV12) {
         if (info.isSecure || info.isUbwc || ((width | height) & 1u)) return false;
         // Android YV12 has a 16-byte Y stride and two independently padded
         // chroma planes. Use the allocation height for the plane boundaries.
-        const uint64_t stride = info.width ? info.width : ((uint64_t{width} + 15) & ~15ULL);
+        const uint64_t stride = srcStride ? srcStride : ((uint64_t{width} + 15) & ~15ULL);
         const uint32_t rows = info.height ? info.height : height;
         if ((stride & 15u) || (rows & 1u)) return false;
         const uint64_t chromaStride = ((stride / 2) + 15) & ~15ULL;
@@ -1722,8 +2000,13 @@ static bool inputFits(const GraphicHandleInfo& info, uint32_t width, uint32_t he
         if (info.isSecure) return false;
         // RGBX shares the RGBA byte layout. Conversion ignores the fourth channel.
         const uint32_t fmt = info.isUbwc ? PixFmt::RGBA_UBWC : PixFmt::HAL_RGBA_8888;
-        const auto bytes = c2dLayout(width, height, fmt, info.width, info.height).bytes;
+        const auto bytes = c2dLayout(width, height, fmt, srcStride, info.height).bytes;
         return bytes && bytes <= available;
+    }
+    if (isMainline && (fourcc == V4L2_PIX_FMT_NV12 || fourcc == V4L2_PIX_FMT_NV21)) {
+        // Mainline gralloc (minigbm) reports logical dimensions and may omit Venus's
+        // 128x32 alignment or +4KB tail padding; non-matching buffers are repacked via C2GraphicView.
+        return available >= (static_cast<uint64_t>(width) * height * 3u) / 2u;
     }
     Packing packing;
     switch (fourcc) {
@@ -1735,6 +2018,10 @@ static bool inputFits(const GraphicHandleInfo& info, uint32_t width, uint32_t he
             const auto layout = c2dLayout(width, height, PixFmt::HAL_UYVY);
             return layout.bytes && layout.bytes <= available;
         }
+        case V4L2_PIX_FMT_P010:
+            packing = Packing::P010;
+            break;
+#ifndef OPENC2_MAINLINE
         case V4L2_PIX_FMT_NV12_128:
         case V4L2_PIX_FMT_NV12_512: {
             const auto layout = nv12PortLayout(width, height, info.format);
@@ -1754,6 +2041,7 @@ static bool inputFits(const GraphicHandleInfo& info, uint32_t width, uint32_t he
         case V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_P010_VENUS:
             packing = Packing::P010;
             break;
+#endif
         default:
             return true;  // Other formats retain their allocator contract.
     }
@@ -1775,29 +2063,41 @@ static bool inputFits(const GraphicHandleInfo& info, uint32_t width, uint32_t he
 bool OpenC2Encoder::ensureInputPortConfiguredLocked(const GraphicHandleInfo& ginfo) {
     const uint32_t width = mIntfHelper->getWidth();
     const uint32_t height = mIntfHelper->getHeight();
+    const bool isMainline = mV4l2.isMainlineVenus();
+    const uint32_t srcStride = ginfo.stride ? ginfo.stride : ginfo.width;
 
     const auto inputFmt = V4l2Device::HalPixFmtToV4l2PixFmt(ginfo.format, ginfo.isUbwc);
-    if (!inputFits(ginfo, width, height, inputFmt)) {
+    if (!inputFits(ginfo, width, height, inputFmt, isMainline)) {
         OPENC2_ERROR("Invalid encoder input layout %ux%u fmt=%#x size=%u", width, height,
               inputFmt, ginfo.size);
         return false;
     }
     const bool yv12 = ginfo.format == PixFmt::HAL_YV12;
     if (yv12 && mDesc.isSecure) return false;
+    const bool needsMainlineRepack =
+        isMainline && !yv12 && !NeedsC2dConversion(ginfo) && !ginfo.isSecure &&
+        (ginfo.offset != 0 ||
+         (srcStride != 0 && srcStride != alignedWidth(width, Packing::Venus)) ||
+         (ginfo.height != 0 && ginfo.height != alignedHeight(height, Packing::Venus)) ||
+         ginfo.size < calcSize(width, height, Packing::Venus) + 4096u);
     if (mInputConfigured) {
-        if (mUsesYv12 != yv12) return false;
+        if (mUsesYv12 != yv12 || mUsesYuvRepack != needsMainlineRepack) return false;
         if (mUsesC2d != NeedsC2dConversion(ginfo) ||
-            (!mUsesC2d && inputFmt != mLastV4l2InFmt)) return false;
+            (!mUsesC2d && !isMainline && inputFmt != mLastV4l2InFmt)) return false;
         // Reconfigure C2D surface parameters if UBWC flag or stride changes mid-stream
-        if (mUsesC2d && mC2d.needsReconfig(width, height, ginfo.width, ginfo.flags, ginfo.height)) {
+        if (mUsesC2d && mC2d.needsReconfig(width, height, srcStride, ginfo.flags, ginfo.height)) {
+#ifdef OPENC2_MAINLINE
+            const auto outMode = OpenC2C2d::OutputMode::NV12;
+#else
             const auto outMode =
                 (mLastV4l2InFmt == V4L2_PIX_FMT_NV12_512)
                     ? OpenC2C2d::OutputMode::Heif
                     : (mLastV4l2InFmt == V4L2_PIX_FMT_NV12
                            ? OpenC2C2d::OutputMode::NV12
                            : OpenC2C2d::OutputMode::NV12_UBWC);
+#endif
             const bool fullRange = (mEffectiveColorAspects.range == C2Color::RANGE_FULL);
-            if (!mC2d.configureRgbaToYuv(width, height, ginfo.width, ginfo.flags,
+            if (!mC2d.configureRgbaToYuv(width, height, srcStride, ginfo.flags,
                                           outMode, fullRange, ginfo.height) ||
                 mC2d.v4l2OutputPixFmt() != mLastV4l2InFmt) return false;
         }
@@ -1807,6 +2107,7 @@ bool OpenC2Encoder::ensureInputPortConfiguredLocked(const GraphicHandleInfo& gin
     uint32_t v4l2InFmt = inputFmt;
     mUsesC2d = false;
     mUsesYv12 = yv12;
+    mUsesYuvRepack = needsMainlineRepack;
 
     // Route all HAL_PIXEL_FORMAT_RGBA_8888 inputs (linear & UBWC) through C2D.
     if (NeedsC2dConversion(ginfo)) {
@@ -1826,15 +2127,15 @@ bool OpenC2Encoder::ensureInputPortConfiguredLocked(const GraphicHandleInfo& gin
             applyColorAspectsLocked(mEffectiveColorAspects);
         }
         const bool fullRange = (mEffectiveColorAspects.range == C2Color::RANGE_FULL);
-        const bool use8BitLinear = mSoftwareMirror ||
+        const bool use8BitLinear = isMainline || mSoftwareMirror ||
                 (OpenC2VendorXML::Get().encLinearColorFormat() & 0x1) != 0;
         const auto prefMode = (mDesc.codecType == CodecType::HEIC)
                                   ? OpenC2C2d::OutputMode::Heif
                                   : (use8BitLinear ? OpenC2C2d::OutputMode::NV12
                                                    : OpenC2C2d::OutputMode::NV12_UBWC);
-        if (!mC2d.configureRgbaToYuv(width, height, ginfo.width, ginfo.flags, prefMode, fullRange, ginfo.height)) {
+        if (!mC2d.configureRgbaToYuv(width, height, srcStride, ginfo.flags, prefMode, fullRange, ginfo.height)) {
             OPENC2_ERROR("[%s] C2D configuration failed for RGBA_8888 (ubwc=%d %ux%u stride=%u)",
-                  mDesc.c2Name.c_str(), ginfo.isUbwc ? 1 : 0, width, height, ginfo.width);
+                  mDesc.c2Name.c_str(), ginfo.isUbwc ? 1 : 0, width, height, srcStride);
             return false;
         }
         mUsesC2d = true;
@@ -1844,18 +2145,32 @@ bool OpenC2Encoder::ensureInputPortConfiguredLocked(const GraphicHandleInfo& gin
         }
     }
 
-    if (!mV4l2.setFmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, width, height, v4l2InFmt)) {
+    if (isMainline) {
+        // Mainline Linux qcom-venus encoder accepts NV12 only on OUTPUT_MPLANE,
+        // aligns S_FMT dimensions to 128x32, and requires S_SELECTION(CROP) for actual size.
+        v4l2InFmt = V4L2_PIX_FMT_NV12;
+        const V4l2Colorimetry vc = OpenC2ColorUtils::ToV4l2Colorimetry(mEffectiveColorAspects);
+        if (!mV4l2.setFmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, width, height, v4l2InFmt,
+                          nullptr, &vc)) {
+            return false;
+        }
+        uint32_t cl = 0, ct = 0, cw = 0, ch = 0;
+        if (mIntfHelper->getInputCrop(&cl, &ct, &cw, &ch) &&
+            (cl > 0 || ct > 0 || cw < width || ch < height)) {
+            (void)mV4l2.setCrop(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, cl, ct, cw, ch);
+        } else {
+            (void)mV4l2.setCrop(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 0, 0, width, height);
+        }
+    } else if (!mV4l2.setFmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, width, height, v4l2InFmt)) {
         if (mUsesC2d && v4l2InFmt != V4L2_PIX_FMT_NV12) {
             OPENC2_WARN("[%s] S_FMT(%s) failed; falling back to NV12",
                   mDesc.c2Name.c_str(), V4l2Device::V4l2PixFmtName(v4l2InFmt));
             v4l2InFmt = V4L2_PIX_FMT_NV12;
-            if (mUsesC2d) {
-                if (!mC2d.configureRgbaToYuv(width, height, ginfo.width, ginfo.flags,
-                                             OpenC2C2d::OutputMode::NV12,
-                                             mEffectiveColorAspects.range == C2Color::RANGE_FULL,
-                                             ginfo.height)) {
-                    return false;
-                }
+            if (!mC2d.configureRgbaToYuv(width, height, srcStride, ginfo.flags,
+                                         OpenC2C2d::OutputMode::NV12,
+                                         mEffectiveColorAspects.range == C2Color::RANGE_FULL,
+                                         ginfo.height)) {
+                return false;
             }
             if (!mV4l2.setFmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, width, height, v4l2InFmt)) {
                 return false;
@@ -1886,13 +2201,13 @@ bool OpenC2Encoder::ensureInputPortConfiguredLocked(const GraphicHandleInfo& gin
               v4l2InFmt, outFmt.fmt.pix_mp.pixelformat);
         return false;
     }
-    if (mUsesC2d || mUsesYv12) {
-        const auto required = mUsesYv12 ? calcSize(width, height, Packing::Venus)
-                                        : mC2d.outputBufSize();
+    if (mUsesC2d || mUsesYv12 || mUsesYuvRepack) {
+        const auto required = (mUsesYv12 || mUsesYuvRepack) ? calcSize(width, height, Packing::Venus)
+                                                            : mC2d.outputBufSize();
         if (!required) return false;
         const uint32_t yuvSize = std::max<uint32_t>(
             required, outFmt.fmt.pix_mp.plane_fmt[0].sizeimage);
-        const bool cached = mUsesYv12 || !mC2d.isUsingGpuC2d();
+        const bool cached = mUsesYv12 || mUsesYuvRepack || !mC2d.isUsingGpuC2d();
         for (uint32_t i = 0; i < mOutputBufCount; ++i) {
             if (!mOutputSlots[i].c2dYuv.alloc(yuvSize, cached, /*mapCpu=*/true)) {
                 OPENC2_ERROR("[%s] Failed to allocate C2D YUV buffer %u (size=%u)",
@@ -1902,6 +2217,7 @@ bool OpenC2Encoder::ensureInputPortConfiguredLocked(const GraphicHandleInfo& gin
         }
     }
 
+#ifndef OPENC2_MAINLINE
     if (outFmt.fmt.pix_mp.num_planes == 2) {
         const uint32_t extraSize = outFmt.fmt.pix_mp.plane_fmt[1].sizeimage;
         if (extraSize < sizeof(struct msm_vidc_extradata_header)) return false;
@@ -1913,6 +2229,7 @@ bool OpenC2Encoder::ensureInputPortConfiguredLocked(const GraphicHandleInfo& gin
             }
         }
     }
+#endif
 
     if (!mDesc.isSecure && !mCaptureStreamingStarted) {
         if (!queueAllNonSecureCaptureSlotsLocked() ||
@@ -1927,10 +2244,14 @@ bool OpenC2Encoder::ensureInputPortConfiguredLocked(const GraphicHandleInfo& gin
     mLastV4l2InFmt = v4l2InFmt;
     mInputConfigured = true;
     const uint64_t inUsage = (mIntf && mIntf->helper()) ? mIntf->helper()->getInputUsage() : 0u;
+#ifdef OPENC2_MAINLINE
+    const bool v4l2Ubwc = false;
+#else
     const bool v4l2Ubwc = (v4l2InFmt == V4L2_PIX_FMT_NV12_UBWC ||
                            v4l2InFmt == V4L2_PIX_FMT_NV12_TP10_UBWC ||
                            v4l2InFmt == V4L2_PIX_FMT_NV12_P010_UBWC ||
                            v4l2InFmt == V4L2_PIX_FMT_RGBA8888_UBWC);
+#endif
     OPENC2_INFO("[%s] Configured encoder input port: %ux%u halFmt=%s(0x%x) srcUbwc=%d inUsage=0x%llx c2d=%d(gpu=%d) -> v4l2Fmt=%s(0x%x) ubwc=%d slots=%u",
           mDesc.c2Name.c_str(), width, height,
           V4l2Device::HalPixFmtName(static_cast<uint32_t>(ginfo.format)), ginfo.format,
@@ -2034,38 +2355,52 @@ void OpenC2Encoder::applyMirrorLocked() {
 
 void OpenC2Encoder::applyDynamicConfigsLocked() {
     if (!mV4l2.isOpen()) return;
-    applyMirrorLocked();
-    const int32_t blur = mIntfHelper->getEncBlur();
-    if (mLastExternalBlur >= 0 && blur >= 2 && blur != mLastExternalBlur &&
-        IsValidBlur(blur, mIntfHelper->getWidth(), mIntfHelper->getHeight()) &&
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_BLUR_DIMENSIONS, blur)) {
-        mLastExternalBlur = blur;
+    const bool isMainline = mV4l2.isMainlineVenus();
+#ifndef OPENC2_MAINLINE
+    if (!isMainline) {
+        applyMirrorLocked();
+        const int32_t blur = mIntfHelper->getEncBlur();
+        if (mLastExternalBlur >= 0 && blur >= 2 && blur != mLastExternalBlur &&
+            IsValidBlur(blur, mIntfHelper->getWidth(), mIntfHelper->getHeight()) &&
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_BLUR_DIMENSIONS, blur)) {
+            mLastExternalBlur = blur;
+        }
+        const int32_t cvpSkip = mIntfHelper->getEncCvpSkipRatio();
+        if (mLastCvpSkipRatio >= 0 && cvpSkip > 0 && cvpSkip != mLastCvpSkipRatio &&
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_CVP_FRAME_RATE, cvpSkip)) {
+            mLastCvpSkipRatio = cvpSkip;
+        }
     }
-    const int32_t cvpSkip = mIntfHelper->getEncCvpSkipRatio();
-    if (mLastCvpSkipRatio >= 0 && cvpSkip > 0 && cvpSkip != mLastCvpSkipRatio &&
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_CVP_FRAME_RATE, cvpSkip)) {
-        mLastCvpSkipRatio = cvpSkip;
-    }
+#endif
     const uint32_t br = mIntfHelper->getBitrate();
     if (!mUsesConstantQuality && br != mLastBitrate && br > 0) {
-        const int32_t clampedBr = static_cast<int32_t>(
-            std::min<uint32_t>(br, static_cast<uint32_t>(std::numeric_limits<int32_t>::max())));
-        if (mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE, clampedBr)) {
+        const uint32_t clamped = std::clamp<uint32_t>(br, mMinBitrate, mMaxBitrate);
+        if (mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE, static_cast<int32_t>(clamped))) {
             mLastBitrate = br;
+            if (isMainline) {
+                const uint32_t peakBr =
+                    std::min<uint32_t>(mMaxBitrate,
+                                       clamped <= (mMaxBitrate / 2u) ? (clamped * 2u) : mMaxBitrate);
+                mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, static_cast<int32_t>(peakBr));
+            }
         }
     }
     const float rate = mIntfHelper->getOperatingRate();
-    if (mLastOperatingRate >= 0.0f && rate > 0.0f && rate != mLastOperatingRate &&
+    if (!isMainline && mLastOperatingRate >= 0.0f && rate > 0.0f && rate != mLastOperatingRate &&
         mV4l2.setOperatingRate(rate)) {
         mLastOperatingRate = rate;
     }
     const float dynamicFps = mIntfHelper->getEncDynamicFrameRate();
     const float fps = dynamicFps > 0.0f ? dynamicFps : mIntfHelper->getFrameRate();
-    const int32_t complexity = static_cast<int32_t>(mIntfHelper->getComplexity());
-    if (mLastComplexity >= 0 && complexity != mLastComplexity &&
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VENC_COMPLEXITY, complexity)) {
-        mLastComplexity = complexity;
+#ifndef OPENC2_MAINLINE
+    if (!isMainline) {
+        const int32_t complexity = static_cast<int32_t>(mIntfHelper->getComplexity());
+        if (mLastComplexity >= 0 && complexity != mLastComplexity &&
+            mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VENC_COMPLEXITY, complexity)) {
+            mLastComplexity = complexity;
+        }
     }
+#endif
     if (fps > 0.0f && std::fabs(fps - mLastFrameRate) > 0.05f) {
         if (mV4l2.setFrameRate(fps)) {
             mLastFrameRate = fps;
@@ -2073,11 +2408,20 @@ void OpenC2Encoder::applyDynamicConfigsLocked() {
     }
     if (mDesc.codecType == CodecType::VP8) return;
     int32_t ltrIdx = -1;
+#ifdef OPENC2_MAINLINE
+    const uint32_t markCid = V4L2_CID_MPEG_VIDEO_FRAME_LTR_INDEX;
+    const uint32_t useCid = V4L2_CID_MPEG_VIDEO_USE_LTR_FRAMES;
+#else
+    const uint32_t markCid = isMainline ? V4L2_CID_MPEG_VIDEO_FRAME_LTR_INDEX
+                                        : V4L2_CID_MPEG_VIDC_VIDEO_MARKLTRFRAME;
+    const uint32_t useCid = isMainline ? V4L2_CID_MPEG_VIDEO_USE_LTR_FRAMES
+                                       : V4L2_CID_MPEG_VIDC_VIDEO_USELTRFRAME;
+#endif
     if (mIntfHelper->getLtrMarkFrameAndClear(&ltrIdx)) {
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_MARKLTRFRAME, ltrIdx);
+        mV4l2.setCtrl(markCid, ltrIdx);
     }
     if (mIntfHelper->getLtrUseFrameAndClear(&ltrIdx)) {
-        mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_USELTRFRAME, ltrIdx);
+        mV4l2.setCtrl(useCid, ltrIdx);
     }
 }
 
@@ -2296,6 +2640,7 @@ void OpenC2Encoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
             continue;
         }
 
+#ifndef OPENC2_MAINLINE
         // Read optional gralloc COLOR_METADATA (Camera / HDR10 capture) before configuring input
         if (!mAppliedGrallocColor) {
             ColorMetaData qdColor {};
@@ -2323,6 +2668,7 @@ void OpenC2Encoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
                 mAppliedGrallocColor = true;
             }
         }
+#endif
 
         if (!ensureInputPortConfiguredLocked(ginfo)) {
             OpenC2Gralloc::Get().freeImportedBuffer(imported);
@@ -2345,7 +2691,7 @@ void OpenC2Encoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
 
         // Pin Camera GraphicBuffer dmabuf inode to a fixed V4L2 slot when not using C2D
         uint64_t ino = 0;
-        if (!mSoftwareMirror && !mUsesC2d && !mUsesYv12 && ginfo.fd >= 0) {
+        if (!mSoftwareMirror && !mUsesC2d && !mUsesYv12 && !mUsesYuvRepack && ginfo.fd >= 0) {
             struct stat st {};
             if (::fstat(ginfo.fd, &st) == 0) ino = static_cast<uint64_t>(st.st_ino);
         }
@@ -2396,7 +2742,7 @@ void OpenC2Encoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
         auto& slot = mOutputSlots[freeIdx];
         int qFd = ginfo.fd;
         uint32_t qLen = ginfo.size;
-        const bool convert = mUsesC2d || mUsesYv12;
+        const bool convert = mUsesC2d || mUsesYv12 || mUsesYuvRepack;
         const uint32_t mirror = mSoftwareMirror;
         const uint32_t offset = (convert || mirror) ? 0 : ginfo.offset;
 
@@ -2431,14 +2777,17 @@ void OpenC2Encoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
             const uint64_t flushEpoch = mFlushEpoch;
             auto& dst = slot.c2dYuv;
             const bool yv12 = mUsesYv12;
+            const bool yuvRepack = mUsesYuvRepack;
             lk.unlock();
             bool conversionOk = true;
             if (convert) {
                 dst.syncStart(true);
                 conversionOk = yv12
                         ? convertYv12(blocks.front(), width, height, dst.vaddr, dst.size)
-                        : mC2d.convert(ginfo.fd, ginfo.size, dst.dmabufFd, dst.vaddr,
-                                       dst.size, ginfo.offset);
+                        : (yuvRepack
+                               ? repackYuvToVenusNv12(blocks.front(), width, height, dst.vaddr, dst.size)
+                               : mC2d.convert(ginfo.fd, ginfo.size, dst.dmabufFd, dst.vaddr,
+                                              dst.size, ginfo.offset));
                 dst.syncEnd(true);
                 qFd = dst.dmabufFd;
                 qLen = dst.size;
@@ -2509,12 +2858,17 @@ void OpenC2Encoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
         finalSlot.timestampUs = tsUs;
         finalSlot.inUseByDriver = true;
 
-        uint32_t v4l2Flags = isEos ? V4L2_BUF_FLAG_EOS : 0u;
-        if (mDesc.codecType == CodecType::HEIC) {
-            v4l2Flags |= V4L2_BUF_FLAG_PERF_MODE;
-        }
-        if (mEncCvpEnabled && mIntfHelper->getEncCvpMetadata() == 0) {
-            v4l2Flags |= V4L2_BUF_FLAG_CVPMETADATA_SKIP;
+        uint32_t v4l2Flags = 0u;
+        if (!mV4l2.isMainlineVenus()) {
+            if (isEos) v4l2Flags |= V4L2_BUF_FLAG_EOS;
+            if (mDesc.codecType == CodecType::HEIC) {
+                v4l2Flags |= V4L2_BUF_FLAG_PERF_MODE;
+            }
+#ifndef OPENC2_MAINLINE
+            if (mEncCvpEnabled && mIntfHelper->getEncCvpMetadata() == 0) {
+                v4l2Flags |= V4L2_BUF_FLAG_CVPMETADATA_SKIP;
+            }
+#endif
         }
         int extraFd = -1;
         uint32_t extraPayloadLen = 0;
@@ -2537,6 +2891,7 @@ void OpenC2Encoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
             if (mIntfHelper->getEncHdr10PlusInput(&edIn.hdr10Plus)) {
                 edIn.hasHdr10Plus = true;
             }
+#ifndef OPENC2_MAINLINE
             if (mEncCvpEnabled && imported) {
                 uint32_t capFpsQ16 = 0, cvpFpsQ16 = 0;
                 if (OpenC2ColorUtils::ReadEncoderGrallocCvpMetadata(
@@ -2552,6 +2907,7 @@ void OpenC2Encoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
                     }
                 }
             }
+#endif
             finalSlot.inputExtradata.syncStart(/*forWrite=*/true);
             const size_t written = V4l2Device::BuildEncoderInputExtradata(
                 edIn, finalSlot.inputExtradata.vaddr, finalSlot.inputExtradata.size);
@@ -2569,13 +2925,24 @@ void OpenC2Encoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
             // Mark selects a slot, use selects a mask of previously marked slots.
             int32_t value;
             const bool active = mVp8LtrCount && mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+#ifdef OPENC2_MAINLINE
+            const uint32_t markCid = V4L2_CID_MPEG_VIDEO_FRAME_LTR_INDEX;
+            const uint32_t useCid = V4L2_CID_MPEG_VIDEO_USE_LTR_FRAMES;
+#else
+            const uint32_t markCid = mV4l2.isMainlineVenus()
+                                         ? V4L2_CID_MPEG_VIDEO_FRAME_LTR_INDEX
+                                         : V4L2_CID_MPEG_VIDC_VIDEO_MARKLTRFRAME;
+            const uint32_t useCid = mV4l2.isMainlineVenus()
+                                        ? V4L2_CID_MPEG_VIDEO_USE_LTR_FRAMES
+                                        : V4L2_CID_MPEG_VIDC_VIDEO_USELTRFRAME;
+#endif
             if (mIntfHelper->getLtrMarkFrameAndClear(&value) && active &&
                 static_cast<uint32_t>(value) < mVp8LtrCount) {
-                mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_MARKLTRFRAME, value);
+                mV4l2.setCtrl(markCid, value);
             }
             if (mIntfHelper->getLtrUseFrameAndClear(&value) && active &&
                 static_cast<uint32_t>(value) < (1u << mVp8LtrCount)) {
-                mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_USELTRFRAME, value);
+                mV4l2.setCtrl(useCid, value);
             }
         }
         // Consume a sync request only when a real input is ready for QBUF.
@@ -2596,6 +2963,9 @@ void OpenC2Encoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
                 lk.lock();
                 return;
             }
+        }
+        if (qOk && isEos && mV4l2.isMainlineVenus()) {
+            (void)mV4l2.sendStopCmd();
         }
 
         // The first secure input configures the port. Prime CAPTURE before

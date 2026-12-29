@@ -15,7 +15,6 @@
 #include <cstdint>
 #include <vector>
 
-#include "OpenC2Debug.h"
 #include "OpenC2Registry.h"
 
 namespace openc2 {
@@ -51,6 +50,7 @@ struct HardwareCaps {
     static constexpr int32_t kVp8MaxLtrCount = 2;
 
     bool probed = false;
+    bool isMainlineVenus = false;
     uint32_t minWidth = 0;
     uint32_t maxWidth = 0;
     uint32_t stepWidth = 0;
@@ -86,6 +86,7 @@ struct HardwareCaps {
 
 // Probes and caches V4L2 capabilities per (kind, CodecType, isSecure).
 HardwareCaps ProbeHardwareCaps(C2Component::kind_t kind, CodecType type, bool isSecure = false);
+void ClearHardwareCapsCacheForTesting();
 
 // Missing VP8 controls use -1. Validate each tool independently.
 void ApplyVp8ControlRanges(HardwareCaps& caps, int32_t maxLayers, int32_t layers,

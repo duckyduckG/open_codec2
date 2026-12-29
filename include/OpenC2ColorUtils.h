@@ -12,8 +12,11 @@
 // Translate color aspects and HDR metadata between Codec2, gralloc and V4L2.
 
 #include <C2Config.h>
+#ifndef OPENC2_MAINLINE
 #include <color_metadata.h>
+#endif
 #include <cutils/native_handle.h>
+#include <linux/videodev2.h>
 
 #include <cstdint>
 #include <vector>
@@ -65,6 +68,13 @@ enum Matrix : int32_t {
 };
 }  // namespace IsoColor
 
+struct V4l2Colorimetry {
+    uint32_t colorspace = V4L2_COLORSPACE_DEFAULT;
+    uint8_t ycbcrEnc = V4L2_YCBCR_ENC_DEFAULT;
+    uint8_t quantization = V4L2_QUANTIZATION_DEFAULT;
+    uint8_t xferFunc = V4L2_XFER_FUNC_DEFAULT;
+};
+
 // Bidirectional color aspects / HDR10 / HDR10+ / dataspace / libqdMetaData helpers.
 class OpenC2ColorUtils {
 public:
@@ -88,6 +98,11 @@ public:
     // Compute Android HAL dataspace (HAL_DATASPACE_*) from C2ColorAspectsStruct.
     static uint32_t ColorAspectsToDataSpace(const C2ColorAspectsStruct& ca);
 
+    // Standard V4L2 colorimetry (mainline Venus v4l2_pix_format_mplane fields).
+    static V4l2Colorimetry ToV4l2Colorimetry(const C2ColorAspectsStruct& ca);
+    static C2ColorAspectsStruct FromV4l2Colorimetry(const V4l2Colorimetry& vc);
+
+#ifndef OPENC2_MAINLINE
     // Convert between C2ColorAspectsStruct / C2HdrStaticMetadataStruct and Qualcomm ColorMetaData.
     static void ToQdColorMetaData(const C2ColorAspectsStruct& ca,
                                   const C2HdrStaticMetadataStruct* hdrStatic,
@@ -99,6 +114,10 @@ public:
                                     bool* outHasHdr,
                                     C2HdrStaticMetadataStruct* outHdr);
 
+    static bool ReadEncoderGrallocColorMetadata(native_handle_t* importedHandle,
+                                                ColorMetaData* outMeta);
+#endif
+
     // Write COLOR_METADATA, PP_PARAM_INTERLACED, optional UPDATE_REFRESH_RATE & VIDEO_TIMESTAMP_INFO.
     static void WriteDecoderGrallocMetadata(native_handle_t* importedHandle,
                                             const C2ColorAspectsStruct& ca,
@@ -109,9 +128,7 @@ public:
                                             int64_t timestampUs = -1,
                                             uint32_t frameNumber = 0);
 
-    // Read GET_COLOR_METADATA, GET_VT_TIMESTAMP, GET_CVP_METADATA & GET_UBWC_CR_STATS_INFO.
-    static bool ReadEncoderGrallocColorMetadata(native_handle_t* importedHandle,
-                                                ColorMetaData* outMeta);
+    // Read GET_VT_TIMESTAMP, GET_CVP_METADATA & GET_UBWC_CR_STATS_INFO.
     static bool ReadEncoderGrallocVtTimestampUs(native_handle_t* importedHandle,
                                                 int64_t* outTsUs);
     static bool ReadEncoderGrallocCvpMetadata(native_handle_t* importedHandle,

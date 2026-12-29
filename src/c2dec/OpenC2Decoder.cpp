@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "OpenC2BufferAlignment.h"
 #include "OpenC2Caps.h"
 #include "OpenC2ColorUtils.h"
 #include "OpenC2Perf.h"
@@ -359,6 +360,41 @@ c2_status_t OpenC2Decoder::flush_sm(
     };
 
     if (outWasStreaming && capWasStreaming) {
+        if (mV4l2.isMainlineVenus()) {
+            // Mainline qcom-venus flushes synchronously via STREAMOFF (no V4L2_CMD_FLUSH event).
+            const bool outputStopped = mV4l2.streamOff(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+            const bool captureStopped = mV4l2.streamOff(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+            if (!outputStopped || !captureStopped) {
+                mFlushing = false;
+                lk.unlock();
+                onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
+                return C2_CORRUPTED;
+            }
+            for (auto& s : mOutputSlots) {
+                s.inUseByDriver = false;
+                s.assignedInode = 0;
+                s.heldC2Buf.reset();
+                s.stagingInput.reset();
+                s.tag = 0;
+                s.isCodecConfig = false;
+                s.isEosOnly = false;
+            }
+            for (auto& s : mCaptureSlots) {
+                if (s.importedHandle) {
+                    OpenC2Gralloc::Get().freeImportedBuffer(s.importedHandle);
+                    s.importedHandle = nullptr;
+                }
+                s.block.reset();
+                s.stagingCapture.reset();
+                s.dmabufFd = -1;
+                s.inUseByDriver = false;
+                s.assignedInode = 0;
+            }
+            // Mainline qcom-venus vdec_start_capture() no-ops when !inst->streamon_out;
+            // defer STREAMON(CAPTURE) until STREAMON(OUTPUT) succeeds on the next input.
+            mMainlineCaptureNeedsStreamOn = true;
+            mPendingStopCmd = false;
+        } else {
         // msm_vidc only transitions Venus FW to START state once BOTH ports
         // have called STREAMON. Sending V4L2_CMD_FLUSH when only CAPTURE is streaming
         // (e.g. start() -> flush() before first input) triggers FW vDec_Flush(899) state error.
@@ -415,6 +451,7 @@ c2_status_t OpenC2Decoder::flush_sm(
                 onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
                 return C2_CORRUPTED;
             }
+        }
         }
     }
 
@@ -626,15 +663,15 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
         // pre-reconfig buffers rather than end-of-stream.
         const bool isEos = !mInReconfig && !mReconfigPending &&
                            ((ev.flags & (V4L2_BUF_FLAG_LAST | V4L2_BUF_FLAG_EOS)) != 0);
-        // Drop unprocessed output buffers
-        // whose input tag1 is 0 (non-EOS) so Venus stale/unreferenced buffers never render.
+        // Drop unprocessed output buffers whose input tag1 is 0 (non-EOS) on msm_vidc.
+        // Mainline qcom-venus does not echo planes[0].reserved[] tags, so tag1 is always 0 there.
         const bool isUnprocessedTag0 =
-            (!isEos) && (ev.planes[0].tag1 == 0) && (mNextTag > 0);
+            (!mV4l2.isMainlineVenus()) && (!isEos) && (ev.planes[0].tag1 == 0) && (mNextTag > 0);
         const bool isDropped = (!isEos) && (!isUnprocessedTag0) && (ev.planes[0].bytesused == 0);
         const bool hasData = (!isDropped) && (!isUnprocessedTag0) &&
                              (ev.planes[0].bytesused > 0) && (block != nullptr);
 
-        // Parse Venus extradata (EXTRADATA_DEFAULT enabled).
+        // Parse Venus extradata (EXTRADATA_DEFAULT enabled on msm_vidc; unused on mainline Venus).
         // Reuse mScratchExtradata while preserving vector capacity across frames.
         auto hdr10PlusBuf = std::move(mScratchExtradata.hdr10Plus);
         auto hdrHistBuf = std::move(mScratchExtradata.hdrHistogram);
@@ -678,7 +715,8 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
         }
 
         const bool isCorrupt =
-            ((ev.flags & V4L2_BUF_FLAG_DATA_CORRUPT) != 0) || ed.dataCorrupt;
+            ((ev.flags & V4L2_BUF_FLAG_DATA_CORRUPT) != 0) || ed.dataCorrupt ||
+            (mV4l2.isMainlineVenus() && hasData && (ev.flags & V4L2_BUF_FLAG_ERROR) != 0);
         // Only drop corrupt leading frames when qti-ext-dec-drop-corrupt is
         // explicitly enabled; otherwise deliver with FLAG_CORRUPT so adaptive switches keep 1:1 PTS.
         const bool dropLeadingCorrupt =
@@ -747,8 +785,14 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
         C2ColorAspectsStruct resolvedCa = OpenC2ColorUtils::ResolveColorAspects(
             mIntfHelper->getCodedColorAspects(), mIntfHelper->getDefaultColorAspects(),
             mOutWidth, mOutHeight, mDesc.codecType);
-        const bool is10BitOut = (mOutV4l2Fmt == V4L2_PIX_FMT_NV12_TP10_UBWC ||
-                                 mOutV4l2Fmt == V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_P010_VENUS);
+        const bool is10BitOut =
+#ifdef OPENC2_MAINLINE
+            (mOutV4l2Fmt == V4L2_PIX_FMT_P010 || mOutV4l2Fmt == V4L2_PIX_FMT_QC10C);
+#else
+            (mOutV4l2Fmt == V4L2_PIX_FMT_NV12_TP10_UBWC ||
+             mOutV4l2Fmt == V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_P010_VENUS ||
+             mOutV4l2Fmt == V4L2_PIX_FMT_P010 || mOutV4l2Fmt == V4L2_PIX_FMT_QC10C);
+#endif
         if (is10BitOut &&
             (resolvedCa.transfer == C2Color::TRANSFER_ST2084 ||
              resolvedCa.transfer == C2Color::TRANSFER_HLG)) {
@@ -823,26 +867,82 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
                         }
                     } else if (mCaptureSlots[ev.index].stagingCapture.vaddr) {
                         auto& stg = mCaptureSlots[ev.index].stagingCapture;
-                        const uint32_t copyLen = std::min<uint32_t>(
-                            std::min<uint32_t>(mCapturePlane0Size, static_cast<uint32_t>(stg.size)),
-                            dstInfo.size);
                         stg.syncStart(/*forWrite=*/false);
-                        void* dstVa = ::mmap(nullptr, dstInfo.size, PROT_READ | PROT_WRITE,
-                                             MAP_SHARED, dstInfo.fd, 0);
-                        if (dstVa != MAP_FAILED) {
-                            struct dma_buf_sync dstSync {};
-                            dstSync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
-                            while (::ioctl(dstInfo.fd, DMA_BUF_IOCTL_SYNC, &dstSync) != 0 &&
-                                   errno == EINTR) {}
-                            std::memcpy(dstVa, stg.vaddr, copyLen);
-                            dstSync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
-                            while (::ioctl(dstInfo.fd, DMA_BUF_IOCTL_SYNC, &dstSync) != 0 &&
-                                   errno == EINTR) {}
-                            stagingTransferFailed = false;
-                            ::munmap(dstVa, dstInfo.size);
-                        } else {
-                            OPENC2_WARN("[%s] VP8 staging mmap(dstFd=%d, size=%u) failed",
-                                  mDesc.c2Name.c_str(), dstInfo.fd, dstInfo.size);
+                        bool copiedPlanar = false;
+                        if (mV4l2.isMainlineVenus() && mOutV4l2Fmt == V4L2_PIX_FMT_NV12 && block) {
+                            C2GraphicView wv = block->map().get();
+                            if (wv.error() == C2_OK) {
+                                const C2PlanarLayout lay = wv.layout();
+                                if (lay.type == C2PlanarLayout::TYPE_YUV &&
+                                    lay.numPlanes >= 3 && wv.data()[0] && wv.data()[1] && wv.data()[2]) {
+                                    const auto vLay = yuvLayout(mOutWidth, mOutHeight, Packing::Venus);
+                                    const uint32_t srcStride = vLay.stride;
+                                    const uint32_t srcScan = vLay.yRows;
+                                    const auto* srcY = static_cast<const uint8_t*>(stg.vaddr);
+                                    const auto* srcUV = srcY + static_cast<size_t>(srcStride) * srcScan;
+                                    const uint32_t copyW = std::min(mOutWidth, wv.width());
+                                    const uint32_t copyH = std::min(mOutHeight, wv.height());
+                                    const auto& pY = lay.planes[C2PlanarLayout::PLANE_Y];
+                                    const auto& pU = lay.planes[C2PlanarLayout::PLANE_U];
+                                    const auto& pV = lay.planes[C2PlanarLayout::PLANE_V];
+                                    if (pY.colInc == 1 &&
+                                        static_cast<size_t>(srcStride) * (srcScan + (copyH + 1u) / 2u) <= stg.size) {
+                                        for (uint32_t r = 0; r < copyH; ++r) {
+                                            std::memcpy(wv.data()[C2PlanarLayout::PLANE_Y] +
+                                                            static_cast<int64_t>(r) * pY.rowInc,
+                                                        srcY + static_cast<size_t>(r) * srcStride, copyW);
+                                        }
+                                        const uint32_t uvW = (copyW + 1u) / 2u;
+                                        const uint32_t uvH = (copyH + 1u) / 2u;
+                                        const bool semiPlanarNv12 =
+                                            (pU.colInc == 2 && pV.colInc == 2 &&
+                                             wv.data()[C2PlanarLayout::PLANE_V] ==
+                                                 wv.data()[C2PlanarLayout::PLANE_U] + 1 &&
+                                             pU.rowInc == pV.rowInc);
+                                        for (uint32_t r = 0; r < uvH; ++r) {
+                                            const uint8_t* sRow = srcUV + static_cast<size_t>(r) * srcStride;
+                                            if (semiPlanarNv12) {
+                                                std::memcpy(wv.data()[C2PlanarLayout::PLANE_U] +
+                                                                static_cast<int64_t>(r) * pU.rowInc,
+                                                            sRow, uvW * 2u);
+                                            } else {
+                                                uint8_t* dU = wv.data()[C2PlanarLayout::PLANE_U] +
+                                                              static_cast<int64_t>(r) * pU.rowInc;
+                                                uint8_t* dV = wv.data()[C2PlanarLayout::PLANE_V] +
+                                                              static_cast<int64_t>(r) * pV.rowInc;
+                                                for (uint32_t c = 0; c < uvW; ++c) {
+                                                    dU[static_cast<int64_t>(c) * pU.colInc] = sRow[c * 2u];
+                                                    dV[static_cast<int64_t>(c) * pV.colInc] = sRow[c * 2u + 1u];
+                                                }
+                                            }
+                                        }
+                                        copiedPlanar = true;
+                                        stagingTransferFailed = false;
+                                    }
+                                }
+                            }
+                        }
+                        if (!copiedPlanar) {
+                            const uint32_t copyLen = std::min<uint32_t>(
+                                std::min<uint32_t>(mCapturePlane0Size, static_cast<uint32_t>(stg.size)),
+                                dstInfo.size);
+                            void* dstVa = ::mmap(nullptr, dstInfo.size, PROT_READ | PROT_WRITE,
+                                                 MAP_SHARED, dstInfo.fd, 0);
+                            if (dstVa != MAP_FAILED) {
+                                struct dma_buf_sync dstSync {};
+                                dstSync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
+                                while (::ioctl(dstInfo.fd, DMA_BUF_IOCTL_SYNC, &dstSync) != 0 &&
+                                       errno == EINTR) {}
+                                std::memcpy(dstVa, stg.vaddr, copyLen);
+                                dstSync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+                                while (::ioctl(dstInfo.fd, DMA_BUF_IOCTL_SYNC, &dstSync) != 0 &&
+                                       errno == EINTR) {}
+                                stagingTransferFailed = false;
+                                ::munmap(dstVa, dstInfo.size);
+                            } else {
+                                OPENC2_WARN("[%s] Staging mmap(dstFd=%d, size=%u) failed",
+                                      mDesc.c2Name.c_str(), dstInfo.fd, dstInfo.size);
+                            }
                         }
                         stg.syncEnd(/*forWrite=*/false);
                     }
@@ -1042,13 +1142,24 @@ void OpenC2Decoder::onV4l2CaptureDq(const V4l2DqBufEvent& ev) {
 
         const int64_t frameTs = ed.hasTimestamp ? ed.timestampUs : ev.timestampUs;
 
-        if (isDropped && ev.planes[0].tag1 != 0 && !mInFlightWork.empty()) {
+        if (isDropped && !mInFlightWork.empty() &&
+            (ev.planes[0].tag1 != 0 || (mV4l2.isMainlineVenus() && !mInFlightOrder.empty()))) {
             // Retire dropped / 0-byte non-EOS frames (e.g. VP9 invisible/alt-ref) immediately
             // so their C2Work never leaks in mInFlightWork until EOS.
-            auto tagIt = mTagToFrameIndex.find(ev.planes[0].tag1);
-            if (tagIt != mTagToFrameIndex.end()) {
-                const uint64_t dropKey = tagIt->second;
-                mTagToFrameIndex.erase(tagIt);
+            uint64_t dropKey = 0;
+            bool haveDropKey = false;
+            if (ev.planes[0].tag1 != 0) {
+                auto tagIt = mTagToFrameIndex.find(ev.planes[0].tag1);
+                if (tagIt != mTagToFrameIndex.end()) {
+                    dropKey = tagIt->second;
+                    mTagToFrameIndex.erase(tagIt);
+                    haveDropKey = true;
+                }
+            } else if (mV4l2.isMainlineVenus() && !mInFlightOrder.empty()) {
+                dropKey = mInFlightOrder.front();
+                haveDropKey = true;
+            }
+            if (haveDropKey) {
                 auto wIt = mInFlightWork.find(dropKey);
                 if (wIt != mInFlightWork.end()) {
                     auto dropW = std::move(wIt->second);
@@ -1368,6 +1479,78 @@ void OpenC2Decoder::onV4l2PortReconfig(const V4l2ReconfigEvent& ev) {
     notifyWorkerLocked();
 }
 
+void OpenC2Decoder::onV4l2EosEvent() {
+    std::list<std::unique_ptr<C2Work>> doneList;
+    std::shared_ptr<Listener> listener;
+    bool captureFailed = false;
+    {
+        std::lock_guard<std::mutex> lk(mLock);
+        if (mFlushing || mWorkerStop || mEosReached || !mV4l2.isMainlineVenus()) {
+            return;
+        }
+        // If any CAPTURE buffer is still queued, vdec.c will return it with V4L2_BUF_FLAG_LAST.
+        // Only complete EOS from V4L2_EVENT_EOS when CAPTURE is empty (next_buf_last path).
+        for (const auto& s : mCaptureSlots) {
+            if (s.inUseByDriver) {
+                notifyWorkerLocked();
+                return;
+            }
+        }
+        const bool wasNoEosDrain = mDrainNoEosActive && !mPendingEosWork;
+        if (!wasNoEosDrain) {
+            mEosReached = true;
+        }
+        mDrainNoEosActive = false;
+        for (uint64_t key : mInFlightOrder) {
+            auto it = mInFlightWork.find(key);
+            if (it != mInFlightWork.end()) {
+                auto orphan = std::move(it->second);
+                mInFlightWork.erase(it);
+                if (orphan->worklets.empty()) orphan->worklets.emplace_back(new C2Worklet());
+                orphan->worklets.front()->output.ordinal = orphan->input.ordinal;
+                orphan->worklets.front()->output.flags = C2FrameData::FLAG_DROP_FRAME;
+                orphan->workletsProcessed = 1u;
+                orphan->result = C2_OK;
+                doneList.push_back(std::move(orphan));
+                listener = mListener;
+            }
+        }
+        mInFlightOrder.clear();
+        mInFlightWork.clear();
+        mTagToFrameIndex.clear();
+
+        if (wasNoEosDrain) {
+            captureFailed = !mV4l2.sendStartCmd();
+        } else if (mPendingEosWork) {
+            mHasPendingNonEmptyEos = false;
+            auto eosW = std::move(mPendingEosWork);
+            if (eosW->worklets.empty()) eosW->worklets.emplace_back(new C2Worklet());
+            eosW->worklets.front()->output.ordinal = eosW->input.ordinal;
+            eosW->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
+            eosW->workletsProcessed = 1u;
+            eosW->result = C2_OK;
+            doneList.push_back(std::move(eosW));
+            listener = mListener;
+        } else if (mHasPendingNonEmptyEos) {
+            mHasPendingNonEmptyEos = false;
+            auto eosW = std::make_unique<C2Work>();
+            eosW->input.ordinal = mPendingNonEmptyEosOrdinal;
+            eosW->worklets.emplace_back(new C2Worklet());
+            eosW->worklets.front()->output.ordinal = mPendingNonEmptyEosOrdinal;
+            eosW->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
+            eosW->workletsProcessed = 1u;
+            eosW->result = C2_OK;
+            doneList.push_back(std::move(eosW));
+            listener = mListener;
+        }
+        notifyWorkerLocked();
+    }
+    if (!doneList.empty() && listener) {
+        listener->onWorkDone_nb(shared_from_this(), std::move(doneList));
+    }
+    if (captureFailed) onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
+}
+
 void OpenC2Decoder::onV4l2FlushDone(uint32_t flushFlags) {
     std::lock_guard<std::mutex> lk(mLock);
     mDebug.event(*this, "flush-done");
@@ -1456,6 +1639,28 @@ void OpenC2Decoder::onV4l2FatalError(uint32_t eventType) {
 // --- Hardware Initialization, Port Reconfig, & Teardown ---
 
 uint32_t OpenC2Decoder::selectCaptureV4l2PixFmtLocked(uint32_t bitDepth, uint32_t picStruct) const {
+    if (mV4l2.isMainlineVenus()) {
+        if (bitDepth == MSM_VIDC_BIT_DEPTH_10) {
+#ifdef OPENC2_MAINLINE
+            return V4L2_PIX_FMT_P010;
+#else
+            return mIntfHelper->getDecForceNonUbwc() ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_QC10C;
+#endif
+        }
+#ifdef OPENC2_MAINLINE
+        return V4L2_PIX_FMT_NV12;
+#else
+        return (picStruct == MSM_VIDC_PIC_STRUCT_MAYBE_INTERLACED ||
+                mIntfHelper->getDecForceNonUbwc())
+                   ? V4L2_PIX_FMT_NV12
+                   : V4L2_PIX_FMT_QC08C;
+#endif
+    }
+
+#ifdef OPENC2_MAINLINE
+    (void)picStruct;
+    return (bitDepth == MSM_VIDC_BIT_DEPTH_10) ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
+#else
     // Legacy firmware compatibility (configured via system_properties.xml):
     // negotiate PRIMARY NV12_UBWC and use C2D UBWC->NV12 for CPU-read clients.
     const auto& cfg = OpenC2VendorXML::Get();
@@ -1487,6 +1692,7 @@ uint32_t OpenC2Decoder::selectCaptureV4l2PixFmtLocked(uint32_t bitDepth, uint32_
         return V4L2_PIX_FMT_NV12;
     }
     return V4L2_PIX_FMT_NV12_UBWC;
+#endif
 }
 
 void OpenC2Decoder::updateOutputDelayLocked(uint32_t minimum) {
@@ -1545,10 +1751,12 @@ bool OpenC2Decoder::configureCapturePortLocked(uint32_t reqW, uint32_t reqH, uin
         (mDesc.codecType == CodecType::VP8 && cfg.decVp8LegacyOnly());
     if (wantsFlexibleYuv && mOutV4l2Fmt == V4L2_PIX_FMT_NV12) {
         mOutHalFormat = PixFmt::HAL_YCBCR_420_888;
+#ifndef OPENC2_MAINLINE
     } else if (wantsFlexibleYuv && forceUbwcLinearReadback &&
                mOutV4l2Fmt == V4L2_PIX_FMT_NV12_UBWC) {
         mMpeg2UbwcToLinear = true;
         mOutHalFormat = PixFmt::HAL_YCBCR_420_888;
+#endif
     }
     mOutWidth = std::max<uint32_t>(reqW, capFmt.fmt.pix_mp.width);
     mOutHeight = std::max<uint32_t>(reqH, capFmt.fmt.pix_mp.height);
@@ -1608,6 +1816,12 @@ bool OpenC2Decoder::configureCapturePortLocked(uint32_t reqW, uint32_t reqH, uin
     mV4l2.setCaptureNumPlanes(mCaptureNumPlanes);
     if (!mV4l2.streamOn(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) {
         return false;
+    }
+    mMainlineCaptureNeedsStreamOn = false;
+    if (mPendingStopCmd && mV4l2.isMainlineVenus() &&
+        mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) {
+        mPendingStopCmd = false;
+        (void)mV4l2.sendStopCmd();
     }
 
     mIntfHelper->updateOutputSize(mOutWidth, mOutHeight);
@@ -1804,6 +2018,9 @@ bool OpenC2Decoder::shouldDropForRenderRateLocked(int64_t timestampUs) {
 }
 
 void OpenC2Decoder::applyTimestampReorderLocked() {
+#ifdef OPENC2_MAINLINE
+    return;
+#else
     if (!mV4l2.isOpen()) return;
     constexpr uint32_t kTimestampReorderControl = V4L2_CID_MPEG_VIDC_VIDEO_DISABLE_TIMESTAMP_REORDER;
     const int32_t requestedDisable =
@@ -1820,10 +2037,19 @@ void OpenC2Decoder::applyTimestampReorderLocked() {
         mV4l2.setCtrl(kTimestampReorderControl, requestedDisable)) {
         mLastTimestampReorderDisable = requestedDisable;
     }
+#endif
 }
 
 void OpenC2Decoder::applyDynamicControlsLocked() {
     if (!mV4l2.isOpen()) return;
+    if (mV4l2.isMainlineVenus()) {
+        const float fps = mIntfHelper->getFrameRate();
+        if (fps > 0.0f && fps != mLastFrameRate && mV4l2.setFrameRate(fps)) {
+            mLastFrameRate = fps;
+        }
+        return;
+    }
+#ifndef OPENC2_MAINLINE
     applyTimestampReorderLocked();
 
     const int32_t v4l2Prio = (mIntfHelper->getPriority() < 0) ? 0 : 1;
@@ -1853,6 +2079,7 @@ void OpenC2Decoder::applyDynamicControlsLocked() {
             mLastLowLatency = ll;
         }
     }
+#endif
 }
 
 bool OpenC2Decoder::initV4l2Locked() {
@@ -1860,6 +2087,50 @@ bool OpenC2Decoder::initV4l2Locked() {
         return false;
     }
 
+    const bool isMainline = mV4l2.isMainlineVenus();
+    // Each new VIDC session starts with its own control defaults.
+    mControlsDirty = false;
+    mDecodeOrderActive = false;
+    mLastTimestampReorderDisable = -1;
+
+    const uint32_t initW = std::max<uint32_t>(mDesc.minWidth, mIntfHelper->getWidth());
+    const uint32_t initH = std::max<uint32_t>(mDesc.minHeight, mIntfHelper->getHeight());
+    const uint32_t codecFourcc = V4l2Device::CodecTypeToV4l2PixFmt(mDesc.codecType);
+    struct v4l2_format outFmt {};
+
+    if (isMainline) {
+        if (mDesc.isSecure) {
+            OPENC2_ERROR("[%s] Mainline qcom-venus does not support secure sessions",
+                         mDesc.c2Name.c_str());
+            return false;
+        }
+        mHasOperatingRateCtrl = false;
+        mHasLowLatencyHintCtrl = false;
+        // Standard mainline Venus decoder controls (vdec_ctrls.c).
+        mV4l2.setCtrl64(V4L2_CID_MPEG_VIDEO_DEC_CONCEAL_COLOR, 0x8000800010LL);
+        const bool thumbMode = mIntfHelper->getThumbnailMode();
+        const bool decodeOrder = thumbMode || mIntfHelper->getDecodeOrder();
+        if (decodeOrder) {
+            mDecodeOrderActive =
+                mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, 1) &&
+                mV4l2.setCtrl(V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY, 0);
+        }
+        const float fps = mIntfHelper->getFrameRate();
+        mLastFrameRate = mV4l2.setFrameRate(fps) ? fps : 0.0f;
+
+        const V4l2Colorimetry vc = OpenC2ColorUtils::ToV4l2Colorimetry(mIntfHelper->getColorAspects());
+        if (!mV4l2.setFmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, initW, initH, codecFourcc,
+                          &outFmt, &vc)) {
+            return false;
+        }
+        if (!mV4l2.getFmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, &outFmt) ||
+            outFmt.fmt.pix_mp.plane_fmt[0].sizeimage == 0) {
+            return false;
+        }
+    } else {
+#ifdef OPENC2_MAINLINE
+        return false;
+#else
     // 1. Secure mode FIRST (no userspace buffer prefetch).
     if (mDesc.isSecure) {
         if (!mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_SECURE, 1)) {
@@ -1867,11 +2138,6 @@ bool OpenC2Decoder::initV4l2Locked() {
             return false;
         }
     }
-
-    // Each new VIDC session starts with its own control defaults.
-    mControlsDirty = false;
-    mDecodeOrderActive = false;
-    mLastTimestampReorderDisable = -1;
 
     // 2. Conceal colors from system_properties.xml
     const auto& cfg = OpenC2VendorXML::Get();
@@ -1917,17 +2183,14 @@ bool OpenC2Decoder::initV4l2Locked() {
         mV4l2.setCtrl(V4L2_CID_MPEG_VIDC_VIDEO_BUFFER_SIZE_LIMIT, static_cast<int32_t>(reqMaxIn));
     }
 
-    const uint32_t initW = std::max<uint32_t>(mDesc.minWidth, mIntfHelper->getWidth());
-    const uint32_t initH = std::max<uint32_t>(mDesc.minHeight, mIntfHelper->getHeight());
-    const uint32_t codecFourcc = V4l2Device::CodecTypeToV4l2PixFmt(mDesc.codecType);
-
-    struct v4l2_format outFmt {};
     if (!mV4l2.setFmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, initW, initH, codecFourcc, &outFmt)) {
         return false;
     }
     if (!mV4l2.getFmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, &outFmt) ||
         outFmt.fmt.pix_mp.plane_fmt[0].sizeimage == 0) {
         return false;
+    }
+#endif
     }
     mInputBufSize = std::max(kMinInputBufferBytes, outFmt.fmt.pix_mp.plane_fmt[0].sizeimage);
     mIntfHelper->updateInputMaxBufSize(mInputBufSize);
@@ -1944,10 +2207,25 @@ bool OpenC2Decoder::initV4l2Locked() {
     mOutputBufCount = actualIn;
     mOutputSlots.resize(mOutputBufCount);
 
-    // 6. Configure raw CAPTURE_MPLANE (output)
+    // 6. Configure raw CAPTURE_MPLANE (output).
+    // Mainline qcom-venus vdec_start_capture() no-ops until OUTPUT is streaming and
+    // V4L2_EVENT_SOURCE_CHANGE fires, so defer CAPTURE REQBUFS/STREAMON until reconfig.
+    mPendingStopCmd = false;
+    mMainlineCaptureNeedsStreamOn = false;
     uint32_t initCapFmt = selectCaptureV4l2PixFmtLocked(
         MSM_VIDC_BIT_DEPTH_8, MSM_VIDC_PIC_STRUCT_PROGRESSIVE);
-    if (!configureCapturePortLocked(initW, initH, initCapFmt)) {
+    if (isMainline) {
+        mOutWidth = initW;
+        mOutHeight = initH;
+        mCropLeft = 0;
+        mCropTop = 0;
+        mCropWidth = initW;
+        mCropHeight = initH;
+        mOutV4l2Fmt = initCapFmt;
+        mOutHalFormat = V4l2Device::V4l2PixFmtToHalPixFmt(initCapFmt);
+        mCaptureNumPlanes = 1;
+        mV4l2.setCaptureNumPlanes(1);
+    } else if (!configureCapturePortLocked(initW, initH, initCapFmt)) {
         return false;
     }
 
@@ -1956,6 +2234,7 @@ bool OpenC2Decoder::initV4l2Locked() {
     cbs.onOutputDq = [this](const V4l2DqBufEvent& e) { onV4l2OutputDq(e); };
     cbs.onCaptureDq = [this](const V4l2DqBufEvent& e) { onV4l2CaptureDq(e); };
     cbs.onPortReconfig = [this](const V4l2ReconfigEvent& e) { onV4l2PortReconfig(e); };
+    cbs.onEosEvent = [this]() { onV4l2EosEvent(); };
     cbs.onFlushDone = [this](uint32_t f) { onV4l2FlushDone(f); };
     cbs.onReleaseBufferRef = [this](int fd, uint32_t off) { onV4l2ReleaseBufferRef(fd, off); };
     cbs.onReleaseUnqueuedBuf = [this](uint32_t idx, int fd, int64_t ts) {
@@ -1985,7 +2264,9 @@ void OpenC2Decoder::flushBeforeStopLocked(std::unique_lock<std::mutex>& lk) {
     mFlushing = true;
     mFlushDoneMask = 0;
     constexpr uint32_t expected = V4L2_CMD_FLUSH_OUTPUT | V4L2_CMD_FLUSH_CAPTURE;
-    if (mV4l2.flush(expected)) {
+    if (mV4l2.isMainlineVenus()) {
+        (void)mV4l2.flush(expected);
+    } else if (mV4l2.flush(expected)) {
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         mFlushCv.wait_until(lk, deadline, [&] {
             return mHwError ||
@@ -2030,7 +2311,12 @@ bool OpenC2Decoder::handlePortReconfig() {
     }
     if (anyCapBusy && mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) {
         mFlushDoneMask &= ~V4L2_CMD_FLUSH_CAPTURE;
-        if (mV4l2.flush(V4L2_CMD_FLUSH_CAPTURE)) {
+        if (mV4l2.isMainlineVenus()) {
+            (void)mV4l2.flush(V4L2_CMD_FLUSH_CAPTURE);
+            for (auto& s : mCaptureSlots) {
+                s.inUseByDriver = false;
+            }
+        } else if (mV4l2.flush(V4L2_CMD_FLUSH_CAPTURE)) {
             auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
             mFlushCv.wait_until(lk, deadline, [&] {
                 return mWorkerStop || mHwError || mFlushing ||
@@ -2271,6 +2557,7 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
         mOutHalFormat = PixFmt::HAL_YCBCR_420_888;
         mIntfHelper->updateOutputPixelFormat(mOutHalFormat);
         mEmitConfigOnNextFrame = true;
+#ifndef OPENC2_MAINLINE
     } else if (!mDesc.isSecure &&
                ((mDesc.codecType == CodecType::MPEG2 && OpenC2VendorXML::Get().decMpeg2UbwcOnly()) ||
                 (mDesc.codecType == CodecType::VP8 && OpenC2VendorXML::Get().decVp8LegacyOnly())) &&
@@ -2281,6 +2568,7 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
         mOutHalFormat = PixFmt::HAL_YCBCR_420_888;
         mIntfHelper->updateOutputPixelFormat(mOutHalFormat);
         mEmitConfigOnNextFrame = true;
+#endif
     }
 
     uint64_t usageBits = mDesc.isSecure
@@ -2500,7 +2788,12 @@ c2_status_t OpenC2Decoder::pumpCaptureLocked(std::unique_lock<std::mutex>& lk) {
             !mDesc.isSecure && !mMpeg2UbwcToLinear &&
             mDesc.codecType == CodecType::VP8 && mOutV4l2Fmt == V4L2_PIX_FMT_NV12 &&
             ginfo.size < guardedSize;
-        const bool useStaging = mMpeg2UbwcToLinear || needsVp8Guard;
+        const bool needsMainlineStaging =
+            mV4l2.isMainlineVenus() && !mDesc.isSecure &&
+            (ginfo.size < mCapturePlane0Size ||
+             (mOutV4l2Fmt == V4L2_PIX_FMT_NV12 && ginfo.stride != 0 &&
+              ginfo.stride != alignedWidth(mOutWidth, Packing::Venus)));
+        const bool useStaging = mMpeg2UbwcToLinear || needsVp8Guard || needsMainlineStaging;
 
         // The capture queue cannot describe an offset within a graphic handle.
         // Staging buffers have their own size and start at offset zero.
@@ -2652,7 +2945,10 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
 
         if (size == 0) {
             if (isEos) {
-                const bool canStopHw = mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+                const bool outStreaming = mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+                const bool capStreaming = mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+                const bool canStopHw = outStreaming &&
+                                       (!mV4l2.isMainlineVenus() || capStreaming);
                 mPendingEosWork = std::move(work);
                 if (canStopHw && !mV4l2.sendStopCmd()) {
                     lk.unlock();
@@ -2660,7 +2956,10 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
                     lk.lock();
                     return;
                 }
-                if (!canStopHw) {
+                if (outStreaming && mV4l2.isMainlineVenus() && !capStreaming) {
+                    // Wait for initial SOURCE_CHANGE + STREAMON(CAPTURE) before DEC_CMD_STOP.
+                    mPendingStopCmd = true;
+                } else if (!outStreaming) {
                     auto eosW = std::move(mPendingEosWork);
                     if (eosW && mListener) {
                         if (eosW->worklets.empty()) eosW->worklets.emplace_back(new C2Worklet());
@@ -2694,9 +2993,11 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
         }
 
         uint32_t v4l2Flags = 0;
-        if (isCsd) v4l2Flags |= V4L2_BUF_FLAG_CODECCONFIG;
-        if (isEos) v4l2Flags |= V4L2_BUF_FLAG_EOS;
-        if (mDesc.codecType == CodecType::HEIC) v4l2Flags |= V4L2_BUF_FLAG_PERF_MODE;
+        if (!mV4l2.isMainlineVenus()) {
+            if (isCsd) v4l2Flags |= V4L2_BUF_FLAG_CODECCONFIG;
+            if (isEos) v4l2Flags |= V4L2_BUF_FLAG_EOS;
+            if (mDesc.codecType == CodecType::HEIC) v4l2Flags |= V4L2_BUF_FLAG_PERF_MODE;
+        }
 
         uint64_t frameIdx = work->input.ordinal.frameIndex.peeku();
         int64_t tsUs = static_cast<int64_t>(work->input.ordinal.timestamp.peeku());
@@ -2812,6 +3113,10 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
             bool streamOk = true;
             if (!mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) {
                 streamOk = mV4l2.streamOn(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+                if (streamOk && mMainlineCaptureNeedsStreamOn) {
+                    streamOk = mV4l2.streamOn(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+                    mMainlineCaptureNeedsStreamOn = false;
+                }
             }
             if (!streamOk) {
                 // Buffer is already queued in kernel VB2; do not release slot/dmabuf here.
@@ -2819,6 +3124,14 @@ void OpenC2Decoder::pumpOutputLocked(std::unique_lock<std::mutex>& lk) {
                 onV4l2FatalError(V4L2_EVENT_MSM_VIDC_SYS_ERROR);
                 lk.lock();
                 return;
+            }
+            // Mainline qcom-venus drains via V4L2_DEC_CMD_STOP rather than V4L2_BUF_FLAG_EOS.
+            if (isEos && mV4l2.isMainlineVenus()) {
+                if (mV4l2.isStreaming(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) {
+                    (void)mV4l2.sendStopCmd();
+                } else {
+                    mPendingStopCmd = true;
+                }
             }
             mDebug.input();
         } else {

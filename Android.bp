@@ -37,9 +37,15 @@ cc_library_shared {
     rtti: true,
     cflags: [
         "-Wno-deprecated-declarations",
-    ] + select(soong_config_variable("openc2", "use_dma_heap"), {
-        "true": ["-DOPENC2_USE_DMA_HEAP"],
-        default: [],
+    ] + select(soong_config_variable("openc2", "mainline"), {
+        "true": [
+            "-DOPENC2_MAINLINE",
+            "-DOPENC2_USE_DMA_HEAP",
+        ],
+        default: select(soong_config_variable("openc2", "use_dma_heap"), {
+            "true": ["-DOPENC2_USE_DMA_HEAP"],
+            default: [],
+        }),
     }) + select(soong_config_variable("openc2", "gralloc_mapper_version"), {
         "4": ["-DOPENC2_MAPPER_4"],
         default: [],
@@ -47,13 +53,17 @@ cc_library_shared {
     local_include_dirs: ["include"],
     export_include_dirs: ["include"],
     header_libs: [
-        "display_headers",
         "libcodec2_headers",
         "libcodec2_vndk_headers",
-        "qti_kernel_headers",
-    ] + select(soong_config_variable("openc2", "use_dma_heap"), {
+    ] + select(soong_config_variable("openc2", "mainline"), {
         "true": [],
-        default: ["libion_headers"],
+        default: [
+            "display_headers",
+            "qti_kernel_headers",
+        ] + select(soong_config_variable("openc2", "use_dma_heap"), {
+            "true": [],
+            default: ["libion_headers"],
+        }),
     }),
     srcs: [
         "src/common/OpenC2Debug.cpp",
@@ -73,22 +83,29 @@ cc_library_shared {
         "src/c2denc/OpenC2C2d.cpp",
         "src/c2denc/OpenC2FastCV.cpp",
         "src/c2enc/OpenC2Encoder.cpp",
-    ] + select(soong_config_variable("openc2", "use_dma_heap"), {
+    ] + select(soong_config_variable("openc2", "mainline"), {
         "true": ["src/common/OpenC2DmaHeap.cpp"],
-        default: ["src/common/OpenC2Ion.cpp"],
+        default: select(soong_config_variable("openc2", "use_dma_heap"), {
+            "true": ["src/common/OpenC2DmaHeap.cpp"],
+            default: ["src/common/OpenC2Ion.cpp"],
+        }),
     }),
     shared_libs: [
         "libdl",
         "libcutils",
-        "libhidlbase",
         "libnativewindow",
-        "libqdMetaData",
-    ] + select(soong_config_variable("openc2", "use_dma_heap"), {
+    ] + select(soong_config_variable("openc2", "mainline"), {
         "true": ["libdmabufheap"],
-        default: ["libion"],
-    }) + select(soong_config_variable("openc2", "gralloc_mapper_version"), {
-        "4": ["android.hardware.graphics.mapper@4.0"],
-        default: ["android.hardware.graphics.mapper@3.0"],
+        default: [
+            "libhidlbase",
+            "libqdMetaData",
+        ] + select(soong_config_variable("openc2", "use_dma_heap"), {
+            "true": ["libdmabufheap"],
+            default: ["libion"],
+        }) + select(soong_config_variable("openc2", "gralloc_mapper_version"), {
+            "4": ["android.hardware.graphics.mapper@4.0"],
+            default: ["android.hardware.graphics.mapper@3.0"],
+        }),
     }),
 }
 

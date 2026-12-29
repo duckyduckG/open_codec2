@@ -11,7 +11,9 @@
 
 // Convert RGB input and read back UBWC video using C2D and the shared plane layouts.
 
+#ifndef OPENC2_MAINLINE
 #include <c2d2.h>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -125,7 +127,11 @@ private:
     uint32_t mSrcStridePixels = 0;
     int32_t mFlags = 0;
     bool mFullRange = false;
+#ifndef OPENC2_MAINLINE
     C2D_TARGET_CONFIG mRotation = C2D_TARGET_ROTATE_0;
+#else
+    uint32_t mRotation = 0;
+#endif
     uint32_t mMirror = 0;
     OutputMode mOutputMode = OutputMode::NV12_UBWC;
     uint32_t mV4l2OutFmt = 0;
@@ -134,6 +140,7 @@ private:
     uint32_t mDstYSize = 0;
     uint32_t mDstPlane2Offset = 0;
 
+#ifndef OPENC2_MAINLINE
     // Direct libC2D2 surface state for RGBA-to-YUV conversion and deinterlacing.
     uint32_t mSrcSurface = 0;
     uint32_t mDstSurface = 0;
@@ -142,6 +149,7 @@ private:
     C2D_YUV_SURFACE_DEF mDstYuvDef {};
     C2D_OBJECT mBlit {};
     std::unordered_map<uint64_t, CachedGpuMap> mDstGpuMaps;
+#endif
 };
 
 }  // namespace openc2

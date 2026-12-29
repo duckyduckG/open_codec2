@@ -119,6 +119,7 @@ private:
     void onV4l2OutputDq(const V4l2DqBufEvent& ev);
     void onV4l2CaptureDq(const V4l2DqBufEvent& ev);
     void onV4l2PortReconfig(const V4l2ReconfigEvent& ev);
+    void onV4l2EosEvent();
     void onV4l2FlushDone(uint32_t flushFlags);
     void onV4l2ReleaseBufferRef(int fd, uint32_t offset);
     void onV4l2ReleaseUnqueuedBuf(uint32_t index, int fd, int64_t tsUs);
@@ -186,6 +187,8 @@ private:
     bool mHwError = false;
     bool mFlushing = false;
     bool mEosReached = false;
+    bool mPendingStopCmd = false;
+    bool mMainlineCaptureNeedsStreamOn = false;
     bool mDrainNoEosPending = false;
     bool mDrainNoEosActive = false;
     bool mHasPendingNonEmptyEos = false;

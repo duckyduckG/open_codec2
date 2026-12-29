@@ -36,9 +36,15 @@ namespace openc2 {
 namespace {
 #ifdef OPENC2_USE_DMA_HEAP
 static constexpr size_t kDmaBufHeapNameMaxLen = 128u;
+#ifdef OPENC2_MAINLINE
+static constexpr const char* kDmaHeapSystem = "system";
+static constexpr const char* kDmaHeapSystemUncached = "system";
+static constexpr const char* kDmaHeapSecureBitstream = "system";
+#else
 static constexpr const char* kDmaHeapSystem = "qcom,system";
 static constexpr const char* kDmaHeapSystemUncached = "system-uncached";
 static constexpr const char* kDmaHeapSecureBitstream = "qcom,secure-bitstream";
+#endif
 #else
 // Standard Qualcomm ION heap masks & flags from kernel <linux/msm_ion_ids.h> / <linux/msm_ion.h>
 static constexpr uint32_t kIonHeapSystem = ION_HEAP(ION_SYSTEM_HEAP_ID);  /* 0x02000000 */
@@ -137,8 +143,13 @@ public:
 
         mFlexiblePixelFormats =
             C2StoreFlexiblePixelFormatDescriptorsInfo::AllocShared(2);
+#ifdef OPENC2_MAINLINE
+        mFlexiblePixelFormats->m.values[0] = C2FlexiblePixelFormatDescriptorStruct{
+            PixFmt::HAL_YCBCR_420_888, 8, C2Color::YUV_420, C2Color::SEMIPLANAR_PACKED};
+#else
         mFlexiblePixelFormats->m.values[0] = C2FlexiblePixelFormatDescriptorStruct{
             PixFmt::VENUS_NV12, 8, C2Color::YUV_420, C2Color::SEMIPLANAR_PACKED};
+#endif
         mFlexiblePixelFormats->m.values[1] = C2FlexiblePixelFormatDescriptorStruct{
             HAL_PIXEL_FORMAT_YV12 /* 0x32315659 */, 8, C2Color::YUV_420,
             C2Color::PLANAR_PACKED};
@@ -196,7 +207,8 @@ private:
                 d.bitDepth = 8;
                 d.subsampling = C2Color::YUV_420;
                 d.layout = C2Color::PLANAR_PACKED;
-            } else if (d.pixelFormat == PixFmt::VENUS_NV12) {
+            } else if (d.pixelFormat == PixFmt::VENUS_NV12 ||
+                       d.pixelFormat == PixFmt::HAL_YCBCR_420_888) {
                 d.bitDepth = 8;
                 d.subsampling = C2Color::YUV_420;
                 d.layout = C2Color::SEMIPLANAR_PACKED;

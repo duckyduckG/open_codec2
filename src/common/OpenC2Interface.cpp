@@ -15,7 +15,9 @@
 #include "OpenC2DelayEstimator.h"
 
 #include <C2PlatformSupport.h>
+#ifndef OPENC2_MAINLINE
 #include <QtiGrallocDefs.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -322,6 +324,9 @@ static C2R EncInputUsageSetter(bool /* mayBlock */,
     if (IsSecure) {
         usage |= C2MemoryUsage::READ_PROTECTED;
     }
+#ifdef OPENC2_MAINLINE
+    (void)prof;
+#else
     if (IsHeic) {
         usage &= ~(static_cast<uint64_t>(GRALLOC_USAGE_PRIVATE_ALLOC_UBWC) |
                    static_cast<uint64_t>(GRALLOC_USAGE_PRIVATE_10BIT));
@@ -348,6 +353,7 @@ static C2R EncInputUsageSetter(bool /* mayBlock */,
             }
         }
     }
+#endif
     me.set().value = usage;
     return C2R::Ok();
 }
@@ -357,11 +363,15 @@ static uint64_t ComputeInitialEncInputUsage(CodecType codecType, bool isSecure) 
     if (isSecure) {
         usage |= C2MemoryUsage::READ_PROTECTED;
     }
+#ifdef OPENC2_MAINLINE
+    (void)codecType;
+#else
     if (codecType == CodecType::HEIC) {
         usage |= static_cast<uint64_t>(GRALLOC_USAGE_PRIVATE_HEIF);
     } else if (ShouldAdvertise8BitInputUbwc()) {
         usage |= static_cast<uint64_t>(GRALLOC_USAGE_PRIVATE_ALLOC_UBWC);
     }
+#endif
     return usage;
 }
 
@@ -631,6 +641,7 @@ void OpenC2Interface::initDecoderParams() {
             .withFields({C2F(mDecPixelFormat, value).oneOf({
                 PixFmt::HAL_YCBCR_420_888,
                 PixFmt::HAL_IMPL_DEFINED,
+                PixFmt::HAL_YCBCR_P010,
                 PixFmt::VENUS_NV12,
                 PixFmt::VENUS_NV12_UBWC,
                 PixFmt::VENUS_TP10_UBWC,
@@ -912,9 +923,12 @@ void OpenC2Interface::initEncoderParams() {
         PixFmt::HAL_YCRCB_420_SP /* 0x11 */,
         PixFmt::HAL_YCBCR_420_888,
         PixFmt::HAL_IMPL_DEFINED,
+#ifndef OPENC2_MAINLINE
         PixFmt::VENUS_NV12,
         PixFmt::VENUS_NV12_UBWC,
+#endif
     };
+#ifndef OPENC2_MAINLINE
     const bool encSupports10Bit =
         (mDesc.codecType == CodecType::HEVC || mDesc.codecType == CodecType::HEIC) &&
         !OpenC2VendorXML::Get().encDisable10BitHevc();
@@ -922,6 +936,7 @@ void OpenC2Interface::initEncoderParams() {
         encPixFmts.push_back(PixFmt::VENUS_TP10_UBWC);
         encPixFmts.push_back(PixFmt::VENUS_P010);
     }
+#endif
     addParameter(
         DefineParam(mEncPixelFormat, C2_PARAMKEY_PIXEL_FORMAT)
             .withDefault(new C2StreamPixelFormatInfo::input(0u, PixFmt::HAL_YCBCR_420_888))

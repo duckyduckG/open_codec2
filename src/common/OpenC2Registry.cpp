@@ -13,13 +13,12 @@
 
 #include "OpenC2Registry.h"
 
-#include <unistd.h>
-
 #include <algorithm>
 #include <utility>
 
 #include "OpenC2Caps.h"
 #include "OpenC2Debug.h"
+#include "OpenC2V4l2.h"
 
 namespace openc2 {
 
@@ -79,19 +78,28 @@ static constexpr BaseCodecEntry kKnownCodecs[] = {
 }  // namespace
 
 std::vector<CodecDescriptor> ProbeCodecDescriptors() {
-    const bool hasDecNode = (::access("/dev/video32", F_OK) == 0);
-    const bool hasEncNode = (::access("/dev/video33", F_OK) == 0);
-    const bool hasAnyHardwareNode = hasDecNode || hasEncNode;
+    const V4l2NodeInfo decNode = V4l2Device::DiscoverNode(true);
+    const V4l2NodeInfo encNode = V4l2Device::DiscoverNode(false);
+    const bool hasAnyHardwareNode = decNode.valid() || encNode.valid();
 
     std::vector<CodecDescriptor> res;
     res.reserve(sizeof(kKnownCodecs) / sizeof(kKnownCodecs[0]));
 
     for (const auto& e : kKnownCodecs) {
         const bool isDecoder = (e.kind == C2Component::KIND_DECODER);
-        const bool hasNode = isDecoder ? hasDecNode : hasEncNode;
+        const V4l2NodeInfo& node = isDecoder ? decNode : encNode;
 
-        if (hasAnyHardwareNode && !hasNode) {
-            continue;
+        // If hardware V4L2 nodes exist on this device, only register codecs
+        // supported by the live driver. Mainline qcom-venus does not support
+        // secure sessions, low-latency mode, CQ bitrate mode, or HEIC grid encoding.
+        if (hasAnyHardwareNode) {
+            if (!node.valid()) {
+                continue;
+            }
+            if (node.backend == V4l2BackendKind::MainlineVenus &&
+                (e.isSecure || e.isLowLatency || e.isCqMode || e.codecType == CodecType::HEIC)) {
+                continue;
+            }
         }
 
         const HardwareCaps caps = ProbeHardwareCaps(e.kind, e.codecType, e.isSecure);
@@ -124,8 +132,10 @@ std::vector<CodecDescriptor> ProbeCodecDescriptors() {
         res.push_back(std::move(d));
     }
 
-    OPENC2_INFO("Probed %zu codec descriptors (dec=%d enc=%d)",
-                res.size(), hasDecNode ? 1 : 0, hasEncNode ? 1 : 0);
+    OPENC2_INFO("Probed %zu codec descriptors (dec=%s enc=%s)",
+                res.size(),
+                decNode.valid() ? decNode.path.c_str() : "none",
+                encNode.valid() ? encNode.path.c_str() : "none");
     return res;
 }
 

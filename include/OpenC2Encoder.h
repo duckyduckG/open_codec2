@@ -140,7 +140,10 @@ private:
     bool mInputConfigured = false;
     bool mUsesC2d = false;
     bool mUsesYv12 = false;
+    bool mUsesYuvRepack = false;
     OpenC2C2d mC2d;
+    uint32_t mMinBitrate = 1;
+    uint32_t mMaxBitrate = UINT32_MAX;
     bool mCaptureStreamingStarted = false;
     bool mAppliedGrallocColor = false;
     C2ColorAspectsStruct mEffectiveColorAspects {};

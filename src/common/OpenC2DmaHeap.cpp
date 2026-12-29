@@ -19,6 +19,15 @@ namespace openc2 {
 
 int AllocateDmaHeapBuffer(size_t bytes, bool& cached) {
     static BufferAllocator allocator;
+#ifdef OPENC2_MAINLINE
+    int fd = allocator.Alloc("system", bytes);
+    if (fd >= 0) {
+        cached = true;  // Mainline /dev/dma_heap/system requires CPU cache sync.
+    } else {
+        OPENC2_ERROR("Allocation from system dma_heap failed (%zu bytes): %d", bytes, fd);
+    }
+    return fd;
+#else
     const char* heap = cached ? "qcom,system" : "system-uncached";
     int fd = allocator.Alloc(heap, bytes);
     if (fd < 0) {
@@ -30,6 +39,7 @@ int AllocateDmaHeapBuffer(size_t bytes, bool& cached) {
         }
     }
     return fd;
+#endif
 }
 
 }  // namespace openc2

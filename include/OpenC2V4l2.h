@@ -13,19 +13,49 @@
 
 #include <C2Config.h>
 #include <linux/videodev2.h>
-// Bundled kernel 5.4 VIDC UAPI.
+#include <poll.h>
+#ifdef OPENC2_MAINLINE
+// Mainline Linux qcom-venus UAPI (no Qualcomm msm_vidc_utils.h dependency).
+#include "uapi/mainline/v4l2_venus.h"
+#else
+// Bundled kernel 5.4 VIDC UAPI + mainline V4L2 fallback definitions.
 #include "uapi/msm_vidc_utils.h"
+#include "uapi/mainline/v4l2_venus.h"
+#endif
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
-#include "OpenC2Debug.h"
+#include "OpenC2ColorUtils.h"
 #include "OpenC2Registry.h"
+
+#ifdef OPENC2_MAINLINE
+// Neutral internal bit-depth / picture-structure / flush-flag constants when
+// uapi/msm_vidc_utils.h is excluded by OPENC2_MAINLINE.
+#ifndef MSM_VIDC_BIT_DEPTH_8
+#define MSM_VIDC_BIT_DEPTH_8 0
+#define MSM_VIDC_BIT_DEPTH_10 1
+#endif
+#ifndef MSM_VIDC_PIC_STRUCT_PROGRESSIVE
+#define MSM_VIDC_PIC_STRUCT_PROGRESSIVE 0
+#define MSM_VIDC_PIC_STRUCT_MAYBE_INTERLACED 1
+#endif
+#ifndef V4L2_EVENT_MSM_VIDC_SYS_ERROR
+#define V4L2_EVENT_MSM_VIDC_SYS_ERROR 0x08000008
+#define V4L2_EVENT_MSM_VIDC_HW_OVERLOAD 0x0800000a
+#define V4L2_EVENT_MSM_VIDC_MAX_CLIENTS 0x0800000b
+#define V4L2_EVENT_MSM_VIDC_HW_UNSUPPORTED 0x0800000c
+#endif
+#ifndef V4L2_CID_MPEG_MSM_VIDC_BASE
+#define V4L2_CID_MPEG_MSM_VIDC_BASE 0x00992000
+#endif
+#endif  // OPENC2_MAINLINE
 
 // V4L2 Venus flush commands & flags (from Qualcomm msm_vidc kernel 5.4 UAPI)
 // Split intra-refresh controls may be available at runtime with older build headers.
@@ -74,6 +104,34 @@ enum v4l2_mpeg_vidc_ir_type {
 #endif
 
 namespace openc2 {
+
+enum class V4l2BackendKind : uint32_t {
+    Unknown = 0,
+    MsmVidc,        // Downstream Qualcomm msm_vidc (kernel 5.4+)
+    MainlineVenus,  // Mainline Linux drivers/media/platform/qcom/venus ("qcom-venus")
+};
+
+struct V4l2NodeInfo {
+    std::string path;
+    V4l2BackendKind backend = V4l2BackendKind::Unknown;
+    bool valid() const { return !path.empty() && backend != V4l2BackendKind::Unknown; }
+};
+
+// Injectable V4L2 syscall transport (defaults to POSIX syscalls; overridden in host tests).
+struct V4l2Ops {
+    int (*openFn)(const char* path, int flags) = nullptr;
+    int (*closeFn)(int fd) = nullptr;
+    int (*ioctlFn)(int fd, unsigned long req, void* arg) = nullptr;
+    int (*ppollFn)(struct pollfd* fds, unsigned long nfds,
+                   const struct timespec* tmo, const sigset_t* sigmask) = nullptr;
+    int (*eventfdFn)(unsigned int initval, int flags) = nullptr;
+    ssize_t (*readFn)(int fd, void* buf, size_t count) = nullptr;
+    ssize_t (*writeFn)(int fd, const void* buf, size_t count) = nullptr;
+    std::vector<std::string> (*listNodesFn)() = nullptr;
+};
+
+const V4l2Ops& GetV4l2Ops();
+void SetV4l2OpsForTesting(const V4l2Ops* ops);
 
 struct V4l2PlaneInfo {
     uint32_t bytesused = 0;
@@ -177,6 +235,7 @@ struct V4l2PollCallbacks {
     std::function<void(const V4l2DqBufEvent&)> onOutputDq;
     std::function<void(const V4l2DqBufEvent&)> onCaptureDq;
     std::function<void(const V4l2ReconfigEvent&)> onPortReconfig;
+    std::function<void()> onEosEvent;
     std::function<void(uint32_t flushFlags)> onFlushDone;
     std::function<void(int fd, uint32_t offset)> onReleaseBufferRef;
     std::function<void(uint32_t index, int fd, int64_t tsUs)> onReleaseUnqueuedBuf;
@@ -196,14 +255,20 @@ public:
     void close();
     bool isOpen() const { return mFd >= 0; }
     int fd() const { return mFd; }
+    V4l2BackendKind backendKind() const { return mBackend; }
+    bool isMainlineVenus() const { return mBackend == V4l2BackendKind::MainlineVenus; }
+
+    static V4l2NodeInfo DiscoverNode(bool isDecoder);
 
     bool setCtrl(uint32_t id, int32_t value);
+    bool setCtrl64(uint32_t id, int64_t value);
     bool setIntraRefreshPeriod(int32_t frames, bool preferCyclic);
     bool getCtrl(uint32_t id, int32_t* outValue);
     bool queryCtrl(uint32_t id, struct v4l2_queryctrl* outQc);
 
     bool setFmt(enum v4l2_buf_type type, uint32_t width, uint32_t height,
-                uint32_t pixelformat, struct v4l2_format* outFmt = nullptr);
+                uint32_t pixelformat, struct v4l2_format* outFmt = nullptr,
+                const V4l2Colorimetry* colorimetry = nullptr);
     bool getFmt(enum v4l2_buf_type type, struct v4l2_format* outFmt);
     bool getCrop(enum v4l2_buf_type type, uint32_t* left, uint32_t* top,
                  uint32_t* width, uint32_t* height);
@@ -251,6 +316,7 @@ private:
     void pollLoop();
 
     int mFd = -1;
+    V4l2BackendKind mBackend = V4l2BackendKind::Unknown;
     bool mStopQueuesEos = false;
     int mWakeupFd = -1;
     C2Component::kind_t mKind = C2Component::KIND_OTHER;

@@ -29,6 +29,7 @@ struct GraphicHandleInfo {
     int32_t flags = 0;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t stride = 0;
     bool isUbwc = false;
     bool isSecure = false;
 };
